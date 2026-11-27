@@ -32,6 +32,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { timingSafeEqual } from 'node:crypto';
 import { createWorkerDrainController } from './worker-drain.js';
+import { readWorkerIngressMarker } from './worker-ingress.js';
 import { access, mkdir, readFile } from 'fs/promises';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1968,7 +1969,9 @@ app.use((req, res, next) => {
   return next();
 });
 
-const drainController = createWorkerDrainController();
+const drainController = createWorkerDrainController(() =>
+  process.platform === 'linux' && process.env.CONSOLE_MCP_VISIBLE_OS_LEASES === 'required'
+    ? readWorkerIngressMarker() : {state:'open'});
 const requiredDrainToken = String(process.env.BROWSER_MCP_WORKER_DRAIN_TOKEN || '');
 function authorizedDrainRequest(req) {
   if (requiredDrainToken.length < 32) return false;
