@@ -1961,10 +1961,17 @@ app.use(async (req, res, next) => {
     }
     if (req.path === '/browser-bind') req.body.targetId = before.evidence.targetId;
     const send = res.json.bind(res);
-    const state = { ...before, preserveActiveTarget, release, responsePromise: null };
+    const state = { ...before, preserveActiveTarget, release, responsePending: false, send, responseBody: null };
     res.json = body => {
-      if (state.responsePromise) return res;
-      state.responsePromise = (async () => {
+      if (!state.responsePending) {
+        state.responsePending = true;
+        state.responseBody = body;
+      }
+      return res;
+    };
+    state.completeResponse = async () => {
+      const body = state.responseBody;
+      try {
         let after;
         try {
           const activeTargetId = page && !page.isClosed() ? await getPageTargetId(page) : null;
@@ -1975,11 +1982,10 @@ app.use(async (req, res, next) => {
         } catch { after = { ...before, ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', reason: 'POST_OPERATION_VISIBILITY_UNKNOWN', visibility_verified: false, user_interaction_ready: false }; }
         if (lease?.ok && !lease.isHeld()) after = { ...after, ok:false, status:'WEB_SHARED_LEASE_LOST', visibility_verified:false, user_interaction_ready:false };
         if (after.ok && !preserveActiveTarget) boundVisibleRuntime = after.evidence;
-        if (!res.destroyed && !res.headersSent) send({ ...body, ...(after.ok ? {} : { ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', outcome_unknown: true, automatic_retry_allowed: false }), visible_session: after });
-      })().catch(() => {
-        if (!res.destroyed && !res.headersSent) send({ ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', reason: 'POST_OPERATION_VISIBILITY_UNKNOWN', outcome_unknown: true, automatic_retry_allowed: false });
-      });
-      return res;
+        state.responseBody = { ...body, ...(after.ok ? {} : { ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', outcome_unknown: true, automatic_retry_allowed: false }), visible_session: after };
+      } catch {
+        state.responseBody = { ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', reason: 'POST_OPERATION_VISIBILITY_UNKNOWN', outcome_unknown: true, automatic_retry_allowed: false };
+      }
     };
     dispatched = true;
     return visibleRequest.run(state, next);
@@ -1991,13 +1997,29 @@ app.use(async (req, res, next) => {
 // Await the actual handler and asynchronous postcondition, not HTTP connection events.
 const guardedPost = handler => async (req, res) => {
   const state = visibleRequest.getStore();
+  if (!state) {
+    // Preserve the preexisting diagnostic-handler error boundary.
+    try { await handler(req, res); }
+    catch { if (!res.destroyed && !res.headersSent) res.status(409).json({ok:false,status:'WEB_WORKER_OPERATION_FAILED',outcome_unknown:true,automatic_retry_allowed:false}); }
+    return;
+  }
+  let failure;
   try {
     await handler(req, res);
-    if (state?.responsePromise) await state.responsePromise;
+    if (state.responsePending) await state.completeResponse();
+    else failure = 'WEB_WORKER_RESPONSE_UNVERIFIED';
   } catch {
-    if (!res.destroyed && !res.headersSent) res.status(409).json({ok:false,status:'WEB_WORKER_OPERATION_FAILED',outcome_unknown:true,automatic_retry_allowed:false});
-    if (state?.responsePromise) await state.responsePromise;
-  } finally { if (state) await state.release(); }
+    failure = 'WEB_WORKER_OPERATION_FAILED';
+  } finally {
+    try { await state.release(); }
+    catch { failure = 'WEB_SHARED_LEASE_RELEASE_UNVERIFIED'; }
+  }
+  // A successful response cannot escape before handler, postcondition and
+  // lease release are all confirmed. Disconnect still follows the same cleanup.
+  if (!res.destroyed && !res.headersSent) {
+    if (failure) res.status(409);
+    state.send(failure ? {ok:false,status:failure,outcome_unknown:true,automatic_retry_allowed:false} : state.responseBody);
+  }
 };
 
 app.post('/browser-status', guardedPost(async (_req, res) => {
