@@ -3025,6 +3025,15 @@ function sanitizeProcessInfo(item) {
   };
 }
 
+// Resolve the exact shared Console module only in the managed paired runtime.
+if (process.platform === 'linux' && process.env.CONSOLE_MCP_VISIBLE_OS_LEASES === 'required') {
+  const { startMaintenanceDiagnosticPublisher } = await import(await resolveConsoleService('maintenance-diagnostic-publisher.js'));
+  startMaintenanceDiagnosticPublisher('worker', () => {
+    const s = drainController.snapshot();
+    return { protocol: s.ingressProtocol, state: s.ingressState, generation: s.ingressGeneration,
+      activeCount: s.activeOperations, drained: s.drained };
+  });
+}
 const port = Number(process.env.PORT || process.env.BROWSER_MCP_WORKER_PORT || DEFAULT_WORKER_PORT);
 app.listen(port, '127.0.0.1', () => {
   console.log(`Web browser worker listening on http://127.0.0.1:${port}`);
