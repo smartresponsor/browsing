@@ -1,3 +1,5 @@
+import { requireActionIdentity } from './action-identity.js';
+
 function transitionBetween(before, after) {
   return {
     targetChanged: before.targetId !== after.targetId,
@@ -12,11 +14,14 @@ export async function settleClickTransition({
   initialAfter,
   capture,
   timeoutMs = 1500,
-  pollMs = 100
+  pollMs = 100,
+  requireIdentity = false,
+  verifyTransition = (_before, _after, transition) => Object.values(transition).some(Boolean)
 }) {
   let after = initialAfter;
+  if (requireIdentity) requireActionIdentity(before, after);
   let transition = transitionBetween(before, after);
-  if (Object.values(transition).some(Boolean)) {
+  if (verifyTransition(before, after, transition)) {
     return { after, transition, settled: false, elapsedMs: 0 };
   }
 
@@ -25,8 +30,9 @@ export async function settleClickTransition({
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, Math.max(10, pollMs)));
     after = await capture();
+    if (requireIdentity) requireActionIdentity(before, after);
     transition = transitionBetween(before, after);
-    if (Object.values(transition).some(Boolean)) {
+    if (verifyTransition(before, after, transition)) {
       return {
         after,
         transition,

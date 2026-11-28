@@ -1,3 +1,6 @@
+import { sameActionIdentity } from './action-identity.js';
+import { expectedTransition } from './expected-outcome.js';
+
 /**
  * Observe a single already-triggered submit without ever repeating its mutation.
  * A transient SPA transition may reveal the confirmation several moments later.
@@ -6,6 +9,8 @@
 export async function settleSubmitPostcondition({
   before,
   readSnapshot,
+  requireIdentity = false,
+  expectedOutcome = null,
   maxAttempts = 12,
   intervalMs = 750,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -20,16 +25,27 @@ export async function settleSubmitPostcondition({
     try {
       const snapshot = await readSnapshot();
       if (!snapshot?.after) throw new Error('No page evidence');
+      if (requireIdentity && !sameActionIdentity(before, snapshot.after)) {
+        return { ok: false, status: 'WEB_SUBMIT_POSTCONDITION_UNVERIFIED', verified: false,
+          retrySafe: false, externalActionMayHaveOccurred: true, observationAttempts: attempt,
+          evidence: { kind: 'action-identity-lost' } };
+      }
       const result = classifySubmitPostcondition({
         before,
         after: snapshot.after,
-        visibleText: snapshot.visibleText
+        visibleText: snapshot.visibleText,
+        expectedOutcome
       });
       latest = { ...result, after: snapshot.after, observationAttempts: attempt };
       // A form may display stale validation text while the accepted submission
       // is still navigating to its confirmation screen. Only success is final.
       if (result.verified) return latest;
     } catch (error) {
+      if (requireIdentity && error?.webStatus === 'WEB_TARGET_STALE') {
+        return { ok: false, status: 'WEB_SUBMIT_POSTCONDITION_UNVERIFIED', verified: false,
+          retrySafe: false, externalActionMayHaveOccurred: true, observationAttempts: attempt,
+          evidence: { kind: 'action-identity-lost' } };
+      }
       lastError = String(error?.message || error).slice(0, 300);
     }
   }
@@ -46,7 +62,7 @@ export async function settleSubmitPostcondition({
       };
 }
 
-export function classifySubmitPostcondition({ before, after, visibleText }) {
+export function classifySubmitPostcondition({ before, after, visibleText, expectedOutcome = null }) {
   const text = normalize(visibleText);
   const lower = text.toLowerCase();
 
@@ -99,6 +115,12 @@ export function classifySubmitPostcondition({ before, after, visibleText }) {
   // a distinct confirmation/thank-you route reached after the approved click.
   const reachedConfirmationRoute = Boolean(before?.url && after?.url && before.url !== after.url &&
     /\/(?:confirmation|thank-you|submitted)(?:[/?#]|$)/i.test(after.url));
+  if (expectedOutcome) {
+    const verified = expectedTransition(expectedOutcome,before,after);
+    return {ok:verified,verified,retrySafe:false,externalActionMayHaveOccurred:true,
+      status:verified?'WEB_SUBMIT_VERIFIED':'WEB_SUBMIT_POSTCONDITION_UNVERIFIED',
+      evidence:{kind:verified?'explicit-expected-outcome-observed':'explicit-expected-outcome-unverified'}};
+  }
   const confirmationMatch = confirmationPatterns.find(pattern =>
     pattern.test(lower) && (!pattern.test(beforeText) || reachedConfirmationRoute));
   if (confirmationMatch) {

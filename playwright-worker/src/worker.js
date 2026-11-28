@@ -50,6 +50,10 @@ import {
   parseList
 } from './browser-policy.js';
 import { settleClickTransition } from './click-transition-settle.js';
+import { normalizeSubmitControl, bindSubmitControl, assertSubmitControl } from './submit-control.js';
+import { beginActionEvidence, finishActionEvidence, inspectActionEvidence } from './action-evidence.js';
+import { validateExpectedOutcome, submitReviewBinding, observeExpectedOutcome, assertFreshExpectation, expectedTransition } from './expected-outcome.js';
+import { sessionIdentity, requireActionIdentity, observedControlState, verifiedClickTransition, attemptedActionFailure } from './action-identity.js';
 import { createFillRateLimiter } from './fill-rate-limiter.js';
 import { evaluateLocatorBatches } from './dom-capture-batches.js';
 import { classifyVisibleFailure, failureEnvelope } from './failure-envelope.js';
@@ -1204,6 +1208,22 @@ function sendWebError(res, error, fallbackStatus = 'WEB_OPERATION_FAILED', corre
   });
 }
 
+async function captureBoundAction(target, options = {}, control = null, expected = null) {
+  const identity = { targetId: await getPageTargetId(target), browserSessionId: sessionIdentity(target.context()) };
+  requireActionIdentity(identity);
+  const url = target.url();
+  const artifact = await capturePageArtifact(target, options);
+  const controlState = control ? await control.evaluate(observedControlState).catch(() => null) : null;
+  const expectedObservation = await observeExpectedOutcome(target, expected);
+  const after = { targetId: await getPageTargetId(target), browserSessionId: sessionIdentity(target.context()) };
+  requireActionIdentity(identity, after);
+  requireActionIdentity(identity, { ...after, targetId: artifact.targetId });
+  if (target.isClosed() || target.url() !== url || artifact.url !== url) {
+    throw revisionError('WEB_TARGET_STALE', 'Page changed during action observation.');
+  }
+  return { ...artifact, ...after, controlState, expectedObservation };
+}
+
 async function capturePageArtifact(target, { screenshot = false, screenshotPrefix = 'capture', allowLoginInspection = false, allowCaptchaServiceErrorInspection = false, allowConsentInspection = false } = {}) {
   await ensureNotChallenge(target, { allowLoginInspection, allowCaptchaServiceErrorInspection, allowConsentInspection });
   const fields = await snapshotFields(target);
@@ -1997,7 +2017,7 @@ let boundVisibleRuntime;
 // Execute delegated calls under the same Console-owned kernel lease.
 const guardedRoutes = new Set(['/connector-sync-execute','/browser-bind','/open','/open-job','/chatgpt-snapshot','/page-capture','/page-capture-dom','/page-capture-form','/wait-for-ready','/inspect','/extract-form','/propose','/fill-after-approval','/upload-artifact','/click','/review-before-submit','/submit-after-approval']);
 const leaseRequired = () => process.platform === 'linux' && getPolicy().remoteDebuggingPort === 9223 && process.env.CONSOLE_MCP_VISIBLE_OS_LEASES === 'required';
-const diagnosticRoutes = new Set(['/browser-status', '/health-full', '/shared-browser-status', '/connector-sync-plan', '/browser-cdp-targets', '/browser-targets', '/browser-cdp-verify-chatgpt-home', '/browser-cdp-cleanup-plan-chatgpt-home']);
+const diagnosticRoutes = new Set(['/browser-status', '/health-full', '/shared-browser-status', '/connector-sync-plan', '/browser-cdp-targets', '/browser-targets', '/browser-cdp-verify-chatgpt-home', '/browser-cdp-cleanup-plan-chatgpt-home', '/action-evidence-status']);
 app.use(async (req, res, next) => {
   if (req.path === '/healthz') return next();
   const delegated = req.path.startsWith('/lease-v1/');
@@ -2027,11 +2047,16 @@ app.use(async (req, res, next) => {
   let lease;
   let dispatched = false;
   let released = false;
-  const release = async () => {
+  const release = async finalize => {
     if (released) return;
     released = true;
+    let releaseFailed = false;
     try { if (lease?.ok) await lease.release(); }
-    finally { visibleOperationInFlight = false; releaseDrainOperation(); }
+    catch { releaseFailed = true; }
+    try {
+      if (finalize) await finalize(releaseFailed);
+      if (releaseFailed) throw Error('WEB_SHARED_LEASE_RELEASE_UNVERIFIED');
+    } finally { visibleOperationInFlight = false; releaseDrainOperation(); }
   };
   try {
     const correlationId = req.body?.correlation?.invocationId || randomUUID();
@@ -2124,16 +2149,42 @@ const guardedPost = handler => async (req, res) => {
   } catch {
     failure = 'WEB_WORKER_OPERATION_FAILED';
   } finally {
-    try { await state.release(); }
-    catch { failure = 'WEB_SHARED_LEASE_RELEASE_UNVERIFIED'; }
+    try {
+      await state.release(async releaseFailed => {
+        if(releaseFailed) failure='WEB_SHARED_LEASE_RELEASE_UNVERIFIED';
+        if(!state.actionEvidence) return;
+        const body=state.responseBody??{};
+        const disposition=!state.actionAttempted?'not_attempted':
+          !failure && body.ok===true && body.verified===true && body.visible_session?.ok===true && body.outcome_unknown!==true?'verified':
+          !failure && body.visible_session?.ok===true && body.status==='WEB_SUBMIT_VALIDATION_FAILED'?'validation_failed':'uncertain';
+        try {
+          const ref=await finishActionEvidence(state.actionEvidence,disposition);
+          state.responseBody={...body,...ref,actionEvidenceScope:'worker',automatic_retry_allowed:false};
+        } catch {
+          failure='WEB_ACTION_EVIDENCE_TERMINAL_UNVERIFIED';
+          state.responseBody={...body,actionEvidenceId:state.actionEvidence.id,actionEvidenceTerminalUnverified:true};
+        }
+      });
+    } catch { failure = failure??'WEB_SHARED_LEASE_RELEASE_UNVERIFIED'; }
   }
   // A successful response cannot escape before handler, postcondition and
   // lease release are all confirmed. Disconnect still follows the same cleanup.
   if (!res.destroyed && !res.headersSent) {
     if (failure) res.status(409);
-    state.send(failure ? {ok:false,status:failure,outcome_unknown:true,automatic_retry_allowed:false} : state.responseBody);
+    state.send(failure ? {ok:false,status:failure,outcome_unknown:true,automatic_retry_allowed:false, ...(state.actionEvidence?{actionEvidenceId:state.actionEvidence.id,actionEvidenceScope:'worker',mutation_attempted:state.actionAttempted===true}: {})} : state.responseBody);
   }
 };
+
+// Evidence lookup is an authenticated filesystem diagnostic; no CDP or browser lease.
+app.post('/action-evidence-status', guardedPost(async (req,res)=>{
+  if(!parseBrowserWorkerToken()||Object.keys(req.body??{}).some(k=>k!=='actionEvidenceId'))return res.status(403).json({ok:false,status:'WEB_ACTION_EVIDENCE_LOOKUP_DENIED',automatic_retry_allowed:false});
+  try {
+    const observation=await inspectActionEvidence(getPolicy().approvalReceiptRoot,req.body?.actionEvidenceId);
+    res.json({ok:true,status:'WEB_ACTION_EVIDENCE_OBSERVED',actionEvidenceScope:'worker',...observation,automatic_retry_allowed:false});
+  } catch {
+    res.status(409).json({ok:false,status:'WEB_ACTION_EVIDENCE_UNAVAILABLE',outcome_unknown:true,automatic_retry_allowed:false});
+  }
+}));
 
 app.post('/browser-status', guardedPost(async (_req, res) => {
   try {
@@ -2712,14 +2763,18 @@ app.post('/upload-artifact', guardedPost(async (req, res) => {
 
 app.post('/click', guardedPost(async (req, res) => {
   const correlation = normalizeExecutionCorrelation(req.body);
+  let actionAttempted = false;
+  let evidence = null;
   try {
+    const expected = validateExpectedOutcome(req.body?.expectedOutcome);
     const target = await ensurePage();
     const text = String(req.body?.text || '').trim();
     const selector = String(req.body?.selector || '').trim();
     const nth = Number.isInteger(req.body?.nth) && req.body.nth >= 0 ? req.body.nth : 0;
     const googleSso = isSafeGoogleSsoTrigger({ text, selector, nth });
     await ensureNotChallenge(target, { allowLoginInspection: googleSso });
-    const before = await capturePageArtifact(target, { screenshot: false, allowLoginInspection: googleSso });
+    const before = await captureBoundAction(target, { screenshot: false, allowLoginInspection: googleSso }, null, expected);
+    assertFreshExpectation(expected, before);
     assertExpectedRevisions(expectedRevisionsFromBody(req.body), before);
     if (!text && !selector) {
       throw revisionError('WEB_CLICK_TARGET_REQUIRED', 'Either text or selector is required for click.');
@@ -2739,18 +2794,56 @@ app.post('/click', guardedPost(async (req, res) => {
       throw revisionError('WEB_FIELD_NOT_FOUND', 'Click target was not found at the requested index.', { count, nth, selector: selector || null, text: text || null });
     }
     await locator.nth(nth).evaluate(node => node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }));
-    await locator.nth(nth).click();
+    const control = locator.nth(nth);
+    // Retain the exact element handle only for the observation lifetime;
+    // a replacement locator must never prove this control's transition.
+    const handle = await control.elementHandle();
+    if (!handle) throw revisionError('WEB_FIELD_NOT_FOUND', 'Click control unavailable.');
+    try {
+    const actualControl = await handle.evaluate(node=>{
+      const control=node.closest('button,input,a,[role="button"]')??node;
+      return {text:[control.innerText,control.getAttribute('aria-label'),control.getAttribute('title'),control.value].filter(Boolean).join(' '),type:control.form&&control.type==='submit'?'submit':control.getAttribute('type')};
+    });
+    if(classifyFinalActionCandidate(actualControl))throw revisionError('WEB_FINAL_ACTION_REQUIRES_SUBMIT_TOOL','Final submit or destructive controls require the submit tool.');
+    const stateBefore = await handle.evaluate(observedControlState);
+    requireActionIdentity(before, { targetId: await getPageTargetId(target), browserSessionId: sessionIdentity(target.context()) });
+    before.controlState = stateBefore;
+    if (expected) {
+      const fresh = await captureBoundAction(target, { screenshot:false, allowLoginInspection:googleSso }, handle, expected);
+      requireActionIdentity(before,fresh);
+      assertExpectedRevisions({targetId:before.targetId,pageRevision:before.pageRevision,formRevision:before.formRevision},fresh);
+      assertFreshExpectation(expected,fresh);
+      before.expectedObservation = fresh.expectedObservation;
+      before.controlState = fresh.controlState;
+    }
+    evidence = await beginActionEvidence({root:getPolicy().approvalReceiptRoot,kind:'click',before,binding:{selector,text,nth,expected},correlation,actionId:req.body?.actionEvidenceId});
+    const state=visibleRequest.getStore();state.actionEvidence=evidence;
+    const finalBefore=await captureBoundAction(target,{screenshot:false,allowLoginInspection:googleSso},handle,expected);
+    requireActionIdentity(before,finalBefore);
+    assertExpectedRevisions({targetId:before.targetId,pageRevision:before.pageRevision,formRevision:before.formRevision},finalBefore);
+    assertFreshExpectation(expected,finalBefore);
+    const finalControl=await handle.evaluate(node=>{
+      const control=node.closest('button,input,a,[role="button"]')??node;
+      return {text:[control.innerText,control.getAttribute('aria-label'),control.getAttribute('title'),control.value].filter(Boolean).join(' '),type:control.form&&control.type==='submit'?'submit':control.getAttribute('type')};
+    });
+    if(classifyFinalActionCandidate(finalControl))throw revisionError('WEB_FINAL_ACTION_REQUIRES_SUBMIT_TOOL','Final submit or destructive controls require the submit tool.');
+    before.expectedObservation=finalBefore.expectedObservation;
+    before.controlState=finalBefore.controlState;
+    state.actionAttempted=true;actionAttempted = true;
+    await handle.click();
     await target.bringToFront().catch(() => {});
     await target.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
     await ensureNotChallenge(target, { allowLoginInspection: googleSso });
-    const initialAfter = await capturePageArtifact(target, { screenshot: false, allowLoginInspection: googleSso });
+    const initialAfter = await captureBoundAction(target, { screenshot: false, allowLoginInspection: googleSso }, handle, expected);
     const settled = await settleClickTransition({
       before,
       initialAfter,
-      capture: () => capturePageArtifact(target, { screenshot: false, allowLoginInspection: googleSso })
+      capture: () => captureBoundAction(target, { screenshot: false, allowLoginInspection: googleSso }, handle, expected),
+      requireIdentity: true,
+      verifyTransition: expected ? (a,b) => expectedTransition(expected,a,b) : verifiedClickTransition
     });
     const { after, transition } = settled;
-    const verified = Object.values(transition).some(Boolean);
+    const verified = expected ? expectedTransition(expected,before,after) : verifiedClickTransition(before, after);
     res.json({
       ok: verified,
       status: verified ? 'WEB_CLICK_TRANSITION_VERIFIED' : 'WEB_CLICK_POSTCONDITION_UNVERIFIED',
@@ -2782,18 +2875,31 @@ app.post('/click', guardedPost(async (req, res) => {
         ? 'Continue from the returned target/page/form revisions.'
         : 'Inspect the current page before deciding the next action. Do not automatically repeat the click.'
     });
+    } finally { await handle.dispose().catch(() => {}); }
   } catch (error) {
+    if (actionAttempted) {
+      return res.status(409).json(attemptedActionFailure('click', correlation));
+    }
     sendWebError(res, error, 'WEB_CLICK_FAILED', correlation);
   }
 }));
 
-app.post('/review-before-submit', guardedPost(async (_req, res) => {
+app.post('/review-before-submit', guardedPost(async (req, res) => {
+  let selected = null;
   try {
     const policy = getPolicy();
     const target = await ensurePage();
     await ensureNotChallenge(target);
-    const artifact = await capturePageArtifact(target, { screenshot: true, screenshotPrefix: 'review' });
-    const reviewPayloadHash = approvalPayloadHash(hashStableJson, { reviewHash: artifact.reviewHash });
+    const expected = validateExpectedOutcome(req.body?.expectedOutcome);
+    const artifact = await captureBoundAction(target, { screenshot: true, screenshotPrefix: 'review' }, null, expected);
+    assertFreshExpectation(expected, artifact);
+    selected = await bindSubmitControl(target,normalizeSubmitControl(req.body));
+    const fresh = await captureBoundAction(target,{screenshot:false},null,expected);
+    requireActionIdentity(artifact,fresh);
+    if (artifact.reviewHash !== fresh.reviewHash) throw revisionError('WEB_APPROVAL_STALE','Review changed during control binding.');
+    assertFreshExpectation(expected,fresh);
+    await assertSubmitControl(target,selected);
+    const reviewPayloadHash = approvalPayloadHash(hashStableJson, submitReviewBinding(artifact,expected,selected.binding));
     const approvalReceipt = await createApprovalReceipt({
       root: policy.approvalReceiptRoot,
       kind: 'submit',
@@ -2807,36 +2913,43 @@ app.post('/review-before-submit', guardedPost(async (_req, res) => {
       ...artifact,
       status: 'WEB_REVIEW_READY',
       reviewPayloadHash,
+      expectedOutcome: expected,
+      submitControl: selected.binding,
       approvalReceipt,
       message: 'Review manually before submit. Approve only this exact review receipt/revision before final submit.'
     });
   } catch (error) {
     sendWebError(res, error, 'WEB_REVIEW_CAPTURE_FAILED');
-  }
+  } finally {await selected?.handle.dispose().catch(()=>{});}
 }));
 
 app.post('/submit-after-approval', guardedPost(async (req, res) => {
   const correlation = normalizeExecutionCorrelation(req.body);
+  let actionAttempted = false;
+  let selected = null;
+  let evidence = null;
   try {
     const policy = getPolicy();
+    const expected = validateExpectedOutcome(req.body?.expectedOutcome);
     const approved = req.body?.approved === true;
     const approvalText = String(req.body?.approvalText || '');
 
-    if (policy.requireApprovalForSubmit && (!approved || approvalText !== 'SUBMIT')) {
+    if (!approved || approvalText !== 'SUBMIT') {
       throw revisionError('WEB_APPROVAL_REQUIRED', 'Explicit approvalText=SUBMIT is required for final submit actions.');
     }
 
     const target = await ensurePage();
     await ensureNotChallenge(target);
-    const before = await capturePageArtifact(target, { screenshot: false });
+    const before = await captureBoundAction(target, { screenshot: false }, null, expected);
+    assertFreshExpectation(expected,before);
     assertExpectedRevisions(expectedRevisionsFromBody(req.body), before);
     const expectedReviewHash = String(req.body?.reviewHash || '').trim();
     if (expectedReviewHash && expectedReviewHash !== before.reviewHash) {
       throw revisionError('WEB_APPROVAL_STALE', 'Current page review revision does not match the approved review artifact. Capture a fresh review artifact before submitting.', { expectedReviewHash, actualReviewHash: before.reviewHash });
     }
-    const reviewPayloadHash = approvalPayloadHash(hashStableJson, { reviewHash: before.reviewHash });
-    const approvalReceipt = policy.requireApprovalReceiptForSubmit
-      ? await consumeApprovalReceipt({
+    selected = await bindSubmitControl(target,normalizeSubmitControl(req.body));
+    const reviewPayloadHash = approvalPayloadHash(hashStableJson, submitReviewBinding(before,expected,selected.binding));
+    const approvalReceipt = await consumeApprovalReceipt({
           root: policy.approvalReceiptRoot,
           id: req.body?.approvalReceiptId,
           kind: 'submit',
@@ -2844,42 +2957,37 @@ app.post('/submit-after-approval', guardedPost(async (req, res) => {
           pageRevision: before.pageRevision,
           formRevision: before.formRevision,
           payloadHash: reviewPayloadHash
-        })
-      : null;
+        });
 
-    const text = String(req.body?.text || '').trim();
-    const selector = String(req.body?.selector || '').trim();
-    const nth = Number.isInteger(req.body?.nth) && req.body.nth >= 0 ? req.body.nth : 0;
-    let locator;
-    if (selector) {
-      locator = target.locator(selector);
-    } else if (text) {
-      locator = target.getByRole('button', { name: text, exact: true });
-      if (await locator.count() === 0) {
-        locator = target.getByRole('link', { name: text, exact: true });
-      }
-      if (await locator.count() === 0) {
-        locator = target.getByText(text, { exact: true });
-      }
-    } else {
-      locator = target.locator('button[type="submit"], input[type="submit"]').first();
-    }
-
-    const count = await locator.count();
-    if (count <= nth) {
-      throw new Error(`Submit target not found. Matches: ${count}. Requested index: ${nth}.`);
-    }
-
-    await locator.nth(nth).click();
+    const {text,selector,nth} = selected.binding.descriptor;
+    const fresh = await captureBoundAction(target,{screenshot:false},null,expected);
+    requireActionIdentity(before,fresh);
+    if (fresh.reviewHash !== before.reviewHash) throw revisionError('WEB_APPROVAL_STALE','Review changed before mutation.');
+    assertFreshExpectation(expected,fresh);
+    before.expectedObservation = fresh.expectedObservation;
+    await assertSubmitControl(target,selected);
+    evidence = await beginActionEvidence({root:policy.approvalReceiptRoot,kind:'submit',before,binding:submitReviewBinding(before,expected,selected.binding),correlation,receiptId:approvalReceipt.id,actionId:req.body?.actionEvidenceId});
+    visibleRequest.getStore().actionEvidence=evidence;
+    const finalReview = await captureBoundAction(target,{screenshot:false},null,expected);
+    requireActionIdentity(before,finalReview);
+    if (finalReview.reviewHash !== before.reviewHash) throw revisionError('WEB_APPROVAL_STALE','Review changed after evidence publication.');
+    assertFreshExpectation(expected,finalReview);
+    before.expectedObservation = finalReview.expectedObservation;
+    await assertSubmitControl(target,selected);
+    visibleRequest.getStore().actionAttempted=true;actionAttempted = true;
+    await selected.handle.click();
     await target.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
     await ensureNotChallenge(target);
     const postcondition = await settleSubmitPostcondition({
       before,
+      requireIdentity: true,
+      expectedOutcome: expected,
       readSnapshot: async () => {
         // Capture the URL, form and visible text together. A delayed SPA
         // redirect must not mix a pre-navigation artifact with post-navigation
         // confirmation text from a different document.
-        const after = await capturePageArtifact(target, { screenshot: false });
+        const after = await captureBoundAction(target, { screenshot: false }, null, expected);
+        requireActionIdentity(before, after);
         return { after, visibleText: after.visibleText };
       }
     });
@@ -2899,8 +3007,11 @@ app.post('/submit-after-approval', guardedPost(async (req, res) => {
         : 'Inspect the current page and resolve validation or confirmation uncertainty. Do not automatically repeat submit.'
     });
   } catch (error) {
+    if (actionAttempted) {
+      return res.status(409).json(attemptedActionFailure('submit', correlation));
+    }
     sendWebError(res, error, 'WEB_SUBMIT_FAILED', correlation);
-  }
+  } finally {await selected?.handle.dispose().catch(()=>{});}
 }));
 
 async function listManagedBrowserProcesses(policy = getPolicy()) {

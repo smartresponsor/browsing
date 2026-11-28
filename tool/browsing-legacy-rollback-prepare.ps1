@@ -61,5 +61,34 @@ try {
  Copy-Item -LiteralPath $manifestPath -Destination (Join-Path $base ('legacy-'+$sha+'.manifest.json')) -ErrorAction Stop
  @{ok=$true;status='BROWSING_LEGACY_ROLLBACK_PREPARED';release=$dest;sha=$sha;file_count=$files.Count;runtime_mutated=$false;browser_mutated=$false}|ConvertTo-Json -Compress
 } finally {
- if(Test-Path -LiteralPath $dest){Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue}
+ # The moved bundle is no longer in staging. Remove only the two
+ # known temporary files and then an empty staging directory. Preserve
+ # unexpected members, failed preparations and reparse points for review.
+ if(Test-Path -LiteralPath $dest -PathType Container){
+  try {
+   $stageInfo=Get-Item -LiteralPath $stage -Force -ErrorAction Stop
+   $baseInfo=Get-Item -LiteralPath $base -Force -ErrorAction Stop
+   if(($stageInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      ($baseInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      (-not $stageInfo.PSIsContainer) -or
+      ($stageInfo.Parent.FullName -ne $baseInfo.FullName) -or
+      ($stageInfo.Name -notmatch '^\.legacy-preparing-[a-f0-9]{32}$')){
+    throw 'ROLLBACK_STAGE_CUSTODY_UNVERIFIED'
+   }
+   $members=@(Get-ChildItem -LiteralPath $stage -Force -ErrorAction Stop)
+   foreach($member in $members){
+    if($member.PSIsContainer -or ($member.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       $member.Name -notin @('source.zip','manifest.json')){
+     throw 'ROLLBACK_STAGE_UNEXPECTED_MEMBER'
+    }
+   }
+   foreach($member in $members){
+    [IO.File]::Delete($member.FullName)
+   }
+   [IO.Directory]::Delete($stage,$false)
+  } catch {
+   # A cleanup failure never removes the published rollback artifact.
+   Write-Warning ('Legacy rollback staging preserved: '+$_.Exception.Message)
+  }
+ }
 }
