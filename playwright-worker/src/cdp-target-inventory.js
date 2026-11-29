@@ -360,6 +360,7 @@ export async function listRawCdpTargets(policy) {
 
   return {
     ok: response.ok,
+    inventoryComplete: response.ok && Array.isArray(rawTargets),
     service: 'browser-mcp-browser-worker',
     endpoint,
     status: response.status,

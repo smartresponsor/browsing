@@ -149,4 +149,24 @@ for (const token of [
   assert.equal(workerSource.includes(token), true, `Human-boundary propagation invariant missing: ${token}`);
 }
 
-console.log("Web human-boundary regression passed.");
+// Run exact worker boundary code with a controlled DOM snapshot, no browser.
+const {runInNewContext}=await import("node:vm");
+const start=workerSource.indexOf("async function ensureNotChallenge(");
+const end=workerSource.indexOf("async function ensurePage(",start);
+assert.ok(start>=0 && end>start);
+const context={classifyHumanBoundary,humanBoundaryErrorCode,canInspectCaptchaServiceError,
+ revisionError:(status,message,evidence)=>Object.assign(new Error(message),{webStatus:status,evidence})};
+runInNewContext(workerSource.slice(start,end)+"\nthis.check=ensureNotChallenge;",context);
+const snap=(text,visible=false,interactive=false)=>({title:"Fixture",text,hasVisibleChallengeWidget:visible,hasInteractiveChallengeWidget:interactive});
+const target=snapshot=>({url:()=>"https://example.invalid/",evaluate:async()=>snapshot});
+for(const snapshot of [snap("Please verify you are human"),snap("",true,true)]){
+ await assert.rejects(context.check(target(snapshot)),e=>{
+  assert.equal(e.webStatus,"WEB_CAPTCHA_ACTION_REQUIRED");
+  assert.equal(e.evidence.boundary.source,"playwright-visible-dom");
+  assert.equal(e.evidence.boundary.interactiveChallengeWidget,snapshot.hasInteractiveChallengeWidget);
+  assert.ok(Number.isFinite(Date.parse(e.evidence.boundary.observedAt)));return true;
+ });
+}
+await context.check(target(snap("Ordinary page",true,false)));
+await assert.rejects(context.check(target(snap(loaderFailure,true,false))),e=>e.webStatus==="WEB_CAPTCHA_ACTION_REQUIRED");
+console.log("Web human-boundary regression passed (evidence and fail-closed worker fixture).");

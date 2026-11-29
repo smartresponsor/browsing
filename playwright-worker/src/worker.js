@@ -1,3 +1,4 @@
+import { summarizeAttachInventory } from './attach-target-policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 
@@ -594,8 +595,15 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
       '[data-sitekey]'
     ].join(', '))).some(isVisible);
 
+    const hasInteractiveChallengeWidget = Array.from(document.querySelectorAll([
+      'iframe[src*="recaptcha" i][src*="bframe" i]',
+      'iframe[src*="hcaptcha" i][title*="challenge" i]',
+      'iframe[src*="challenges.cloudflare.com" i][title*="challenge" i]',
+      '[role="dialog"][aria-label*="captcha" i]'
+    ].join(', '))).some(isVisible);
     return {
       title,
+      hasInteractiveChallengeWidget,
       text: `${title}\n${body}`.slice(0, 4000),
       hasPasswordField: Array.from(document.querySelectorAll('input[type="password"]')).some(element => {
         if (!isVisible(element)) return false;
@@ -626,7 +634,7 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
     consentText: snapshot.consentText,
     alertDialogText: snapshot.alertDialogText,
   });
-  if (boundary?.type === 'captcha_service_unavailable' && snapshot.hasVisibleChallengeWidget) {
+  if ((boundary?.type === 'captcha_service_unavailable' && snapshot.hasVisibleChallengeWidget) || (!boundary && snapshot.hasInteractiveChallengeWidget === true)) {
     boundary = {
       type: 'captcha',
       requestedAction: 'Complete the visible human-verification challenge manually in the bound browser target.'
@@ -650,6 +658,10 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
           type: boundary.type,
           requestedAction: boundary.requestedAction,
           targetUrl: target.url(),
+          source: 'playwright-visible-dom',
+          observedAt: new Date().toISOString(),
+          visibleChallengeWidget: snapshot.hasVisibleChallengeWidget === true,
+          interactiveChallengeWidget: snapshot.hasInteractiveChallengeWidget === true,
           title: String(snapshot.title || '').slice(0, 300),
           resumeCondition: 'Re-run page capture or the intended Web operation after the human step is complete.'
         }
@@ -2031,7 +2043,7 @@ let boundVisibleRuntime;
 // Execute delegated calls under the same Console-owned kernel lease.
 const guardedRoutes = new Set(['/connector-sync-execute','/browser-bind','/open','/open-job','/chatgpt-snapshot','/page-capture','/page-capture-dom','/page-capture-form','/wait-for-ready','/inspect','/extract-form','/propose','/fill-after-approval','/upload-artifact','/click','/review-before-submit','/submit-after-approval']);
 const leaseRequired = () => process.platform === 'linux' && getPolicy().remoteDebuggingPort === 9223 && process.env.CONSOLE_MCP_VISIBLE_OS_LEASES === 'required';
-const diagnosticRoutes = new Set(['/browser-status', '/health-full', '/shared-browser-status', '/connector-sync-plan', '/browser-cdp-targets', '/browser-targets', '/browser-cdp-verify-chatgpt-home', '/browser-cdp-cleanup-plan-chatgpt-home', '/action-evidence-status']);
+const diagnosticRoutes = new Set(['/browser-status', '/health-full', '/shared-browser-status', '/connector-sync-plan', '/browser-cdp-targets', '/browser-cdp-attach-admission', '/browser-targets', '/browser-cdp-verify-chatgpt-home', '/browser-cdp-cleanup-plan-chatgpt-home', '/action-evidence-status']);
 app.use(async (req, res, next) => {
   if (req.path === '/healthz') return next();
   const delegated = req.path.startsWith('/lease-v1/');
@@ -2277,6 +2289,16 @@ app.post('/browser-cdp-targets', guardedPost(async (_req, res) => {
     res.json(await listRawCdpTargets(getPolicy()));
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
+  }
+}));
+
+app.post('/browser-cdp-attach-admission', guardedPost(async (_req, res) => {
+  try {
+    const inventory = await listRawCdpTargets(getPolicy());
+    const result = summarizeAttachInventory(inventory);
+    return res.status(result.ok ? 200 : 409).json(result);
+  } catch {
+    return res.status(409).json(summarizeAttachInventory(null));
   }
 }));
 
