@@ -52,3 +52,7 @@ fingerprints also include ARIA state. A generic revision change is diagnostic on
 ## Evidence and validation
 
 Use the current durable action-evidence and approval-receipt protocol. Do not restore a second legacy artifact writer. Run the existing npm test suite, including the adapted isolated Edge action fixture. No production application or browser is used. Historical separate CI is not restored: its unpinned Console checkout and redundant workflow are superseded by the paired build and existing CI, which still require independent publication acceptance.
+
+## Final historical dispositions
+
+Current shared schema binds expected outcomes to click, review and submit; Console extends with provider-local Zod. Retain current durable evidence protocol instead of the legacy standalone writer. The new route fixture executes the exact guarded submit handler with real private receipts/journals and synthetic native observations. It verifies release-before-response, stale approval, replay denial, uncertain click error, identity loss and postprobe failure. Retain the existing semantic form field whitelist; ARIA click state is observed on the selected control, not admitted wholesale for form filling. Use the existing cross-platform CI rather than duplicate legacy workflow. Its Console master checkout is a CI compatibility check only; independently admitted release pairs must pin immutable exact sources.

@@ -16,7 +16,7 @@ assert.equal(readPostconditionTargetId(false,target,null),target);
 
 const worker=fs.readFileSync(new URL('../playwright-worker/src/worker.js',import.meta.url),'utf8');
 const defs=fs.readFileSync(new URL('../mcp-server/src/web-domain-tool-definitions.cjs',import.meta.url),'utf8');
-const ensure=worker.slice(worker.indexOf('async function ensurePage()'),worker.indexOf('async function connectToExistingCdpEndpoint'));
+const ensure=worker.slice(worker.indexOf('async function ensurePage('),worker.indexOf('async function connectToExistingCdpEndpoint'));
 assert.ok(ensure.includes('guard?.evidence?.targetId'), 'Capture must select native-verified exact target ID');
 assert.ok(ensure.includes('if (!guard.preserveActiveTarget) page = selected'), 'Explicit read must not alter shared active page');
 assert.ok(ensure.includes('if (guard?.ok && !policy.externalVisibleChrome)'), 'Verified target must not launch independent browser');

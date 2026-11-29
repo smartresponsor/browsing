@@ -61,5 +61,15 @@ for (const name of ['write.web.form.fill','write.web.form.upload','write.web.for
     `${name} must explicitly select the visible worker`);
 }
 
+const expectation={url:'https://example.invalid/done',element:{selector:'#status',text:'Received'}};
+for(const name of ['write.web.page.click','write.web.form.review.snapshot','write.web.form.submit']){
+ const def=definitions.find(t=>t.consoleName===name);
+ const base=name.endsWith('.submit')?{approved:true,approvalText:'SUBMIT'}:{};
+ const parsed=def.inputSchema.safeParse({...base,expectedOutcome:expectation});
+ assert.equal(parsed.success,true,name);
+ assert.deepEqual(def.toPayload(parsed.data).expectedOutcome,expectation);
+ for(const invalid of [{url:expectation.url},{element:{selector:' ',text:'ok'}},{...expectation,url:'javascript:alert(1)'},{...expectation,unknown:true},{...expectation,url:'https://u:p@example.invalid/'}])
+  assert.equal(def.inputSchema.safeParse({...base,expectedOutcome:invalid}).success,false,name);
+}
 console.log(`Web core domain definitions regression passed: ${definitions.length} Console-consumable tools.`);
 

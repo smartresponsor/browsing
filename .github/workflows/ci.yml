@@ -35,7 +35,23 @@ jobs:
       - name: Install Microsoft Edge
         if: runner.os == 'Windows'
         run: npm exec --prefix playwright-worker -- playwright install msedge
+      - name: Checkout Console build dependency
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: smartresponsor/console-mcp
+          ref: master
+          path: .ci-console
+          persist-credentials: false
+      - name: Build Console native-session dependency
+        env:
+          BROWSER_MCP_CORE_DOMAIN_DEFINITIONS_PATH: ${{ github.workspace }}/mcp-server/src/web-domain-tool-definitions.cjs
+        run: |
+          git -C .ci-console rev-parse HEAD
+          npm --prefix .ci-console ci --ignore-scripts
+          npm --prefix .ci-console run build
       - name: Typecheck runtime sources
         run: npm run typecheck
       - name: Run runtime contract regressions
+        env:
+          BROWSER_MCP_CONSOLE_ROOT: ${{ github.workspace }}/.ci-console
         run: npm test
