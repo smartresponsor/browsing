@@ -550,6 +550,8 @@ function describeJobProfile(targetUrl) {
 }
 
 async function ensureNotChallenge(target, { allowLoginInspection = false, allowCaptchaServiceErrorInspection = false, allowConsentInspection = false } = {}) {
+  const boundaryTargetId = await getPageTargetId(target);
+  const boundaryUrl = target.url();
   const snapshot = await target.evaluate(() => {
     const title = document.title || '';
     const body = document.body?.innerText || '';
@@ -650,14 +652,20 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
   // consent and modal boundaries; do not block ordinary navigation on a footer warning.
   const nonBlockingLoaderWarning = boundary?.type === 'captcha_service_unavailable' && !snapshot.hasVisibleChallengeWidget;
   if (boundary && !(allowLoginInspection && boundary.type === 'login_required') && !(allowConsentInspection && boundary.type === 'consent_required') && !safeReadOnlyServiceInspection && !nonBlockingLoaderWarning) {
+    const finalTargetId = await getPageTargetId(target);
+    if (!/^[a-fA-F0-9]{32}$/.test(boundaryTargetId) || finalTargetId !== boundaryTargetId || target.isClosed() || target.url() !== boundaryUrl) {
+      throw revisionError('WEB_BOUNDARY_REINSPECTION_REQUIRED', 'Boundary target identity could not be confirmed.');
+    }
     throw revisionError(
       humanBoundaryErrorCode(boundary),
       'A human-action boundary was detected. Resolve it manually before Web resumes.',
       {
+        targetId: boundaryTargetId,
         boundary: {
+          targetId: boundaryTargetId,
           type: boundary.type,
           requestedAction: boundary.requestedAction,
-          targetUrl: target.url(),
+          targetUrl: boundaryUrl,
           source: 'playwright-visible-dom',
           observedAt: new Date().toISOString(),
           visibleChallengeWidget: snapshot.hasVisibleChallengeWidget === true,

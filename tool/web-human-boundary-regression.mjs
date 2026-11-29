@@ -154,15 +154,16 @@ const {runInNewContext}=await import("node:vm");
 const start=workerSource.indexOf("async function ensureNotChallenge(");
 const end=workerSource.indexOf("async function ensurePage(",start);
 assert.ok(start>=0 && end>start);
-const context={classifyHumanBoundary,humanBoundaryErrorCode,canInspectCaptchaServiceError,
+const context={classifyHumanBoundary,humanBoundaryErrorCode,canInspectCaptchaServiceError,getPageTargetId:async target=>target.id(),
  revisionError:(status,message,evidence)=>Object.assign(new Error(message),{webStatus:status,evidence})};
 runInNewContext(workerSource.slice(start,end)+"\nthis.check=ensureNotChallenge;",context);
 const snap=(text,visible=false,interactive=false)=>({title:"Fixture",text,hasVisibleChallengeWidget:visible,hasInteractiveChallengeWidget:interactive});
-const target=snapshot=>({url:()=>"https://example.invalid/",evaluate:async()=>snapshot});
+const target=snapshot=>({id:()=>"A".repeat(32),isClosed:()=>false,url:()=>"https://example.invalid/",evaluate:async()=>snapshot});
 for(const snapshot of [snap("Please verify you are human"),snap("",true,true)]){
  await assert.rejects(context.check(target(snapshot)),e=>{
   assert.equal(e.webStatus,"WEB_CAPTCHA_ACTION_REQUIRED");
   assert.equal(e.evidence.boundary.source,"playwright-visible-dom");
+  assert.equal(e.evidence.targetId,"A".repeat(32));assert.equal(e.evidence.boundary.targetId,e.evidence.targetId);
   assert.equal(e.evidence.boundary.interactiveChallengeWidget,snapshot.hasInteractiveChallengeWidget);
   assert.ok(Number.isFinite(Date.parse(e.evidence.boundary.observedAt)));return true;
  });
@@ -170,3 +171,14 @@ for(const snapshot of [snap("Please verify you are human"),snap("",true,true)]){
 await context.check(target(snap("Ordinary page",true,false)));
 await assert.rejects(context.check(target(snap(loaderFailure,true,false))),e=>e.webStatus==="WEB_CAPTCHA_ACTION_REQUIRED");
 console.log("Web human-boundary regression passed (evidence and fail-closed worker fixture).");
+
+for(const mode of ["fallback","changed","closed","url"]){
+ let reads=0,urls=0;
+ const t=target(snap("Please verify you are human",true,true));
+ if(mode==="fallback")t.id=()=>"fallback:unverified";
+ if(mode==="changed")t.id=()=>++reads===1?"A".repeat(32):"B".repeat(32);
+ if(mode==="closed")t.isClosed=()=>true;
+ if(mode==="url")t.url=()=>++urls>2?"https://example.invalid/other":"https://example.invalid/";
+ await assert.rejects(context.check(t),e=>e.webStatus==="WEB_BOUNDARY_REINSPECTION_REQUIRED");
+}
+console.log("BOUNDARY_IDENTITY_DRIFT_DENIED");
