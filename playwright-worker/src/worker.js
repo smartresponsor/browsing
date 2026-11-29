@@ -658,7 +658,7 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
   }
 }
 
-async function ensurePage() {
+async function ensurePage({ exactReattachTargetId } = {}) {
   const policy = getPolicy();
   await assertSessionWindow(policy);
   const guard = visibleRequest.getStore();
@@ -747,7 +747,12 @@ async function ensurePage() {
         break;
       }
     }
-    if (!selected) throw revisionError('WEB_TARGET_STALE', 'Native-verified CDP target no longer belongs to the attached browser.');
+    if (!selected) {
+      // Only explicit bind may recover an exact target already admitted by the
+      // native guard. Other operations must stop, never reattach and replay.
+      if (policy.externalVisibleChrome && exactReattachTargetId === verifiedTargetId) return null;
+      throw revisionError('WEB_TARGET_STALE', 'Native-verified CDP target no longer belongs to the attached browser.');
+    }
     if (!guard.preserveActiveTarget) page = selected;
     return selected;
   }
@@ -1272,7 +1277,7 @@ async function listBrowserTargets() {
 }
 
 async function bindBrowserTarget({ targetId, index, url, urlContains } = {}) {
-  await ensurePage();
+  await ensurePage({ exactReattachTargetId: targetId });
   const pages = browser ? browser.pages() : [];
   let selected = null;
 
@@ -1318,13 +1323,22 @@ async function bindBrowserTarget({ targetId, index, url, urlContains } = {}) {
     });
   }
 
+  const selectedId = await getPageTargetId(selected);
+  if (targetId && (selected.isClosed() || selectedId !== String(targetId))) {
+    throw revisionError('WEB_TARGET_STALE', 'Exact target identity changed before binding.', { targetId: String(targetId) });
+  }
   page = selected;
   await page.bringToFront().catch(() => {});
+  const boundId = await getPageTargetId(page);
+  if (targetId && (page.isClosed() || boundId !== String(targetId))) {
+    page = undefined;
+    throw revisionError('WEB_TARGET_STALE', 'Exact target identity changed during binding.', { targetId: String(targetId) });
+  }
   return {
     ok: true,
     status: 'WEB_TARGET_BOUND',
     bound: {
-      targetId: await getPageTargetId(page),
+      targetId: boundId,
       index: browser.pages().findIndex(item => item === page),
       url: page.url(),
       title: await page.title().catch(() => '')
