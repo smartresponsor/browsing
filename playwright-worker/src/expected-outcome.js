@@ -45,7 +45,7 @@ export function expectedMatches(expected, artifact) {
 export function assertFreshExpectation(expected, before) {
   if (!expected) return;
   const o=before?.expectedObservation;
-  if (!o || !Number.isSafeInteger(o.count) || o.count<0 || o.count>1 || typeof o.visible!=='boolean' || typeof o.textMatched!=='boolean' || (o.textMatched && !o.visible) || (o.count===0 && (o.visible || o.textMatched)) || expectedMatches(expected,before)) {
+  if (!o || !Number.isSafeInteger(o.count) || o.count<0 || o.count>1 || typeof o.visible!=='boolean' || typeof o.textMatched!=='boolean' || (o.textMatched && !o.visible) || (o.count===0 && (o.visible || o.textMatched)) || expectedMatches({element:expected.element},before)) {
     const e=new Error('Expected outcome must be uniquely observable and not already satisfied before mutation.');
     e.webStatus='WEB_EXPECTED_OUTCOME_NOT_FRESH'; throw e;
   }

@@ -15,6 +15,9 @@ const before={targetId:'a'.repeat(32),browserSessionId:'session',url:'https://ex
 const after={...before,url:expected.url,expectedObservation:{count:1,visible:true,textMatched:true}};
 assertFreshExpectation(expected,before);
 assert.throws(()=>assertFreshExpectation(expected,after));
+const preexisting={...after,url:before.url};
+assert.throws(()=>assertFreshExpectation(expected,preexisting),e=>e.webStatus==='WEB_EXPECTED_OUTCOME_NOT_FRESH');
+assert.equal(expectedTransition(expected,preexisting,after),false);
 assert.throws(()=>assertFreshExpectation(expected,{...before,expectedObservation:{count:2}}));
 for(const invalid of [{count:0},{count:0,visible:true,textMatched:true},{count:1,visible:false,textMatched:true}]) assert.throws(()=>assertFreshExpectation(expected,{...before,expectedObservation:invalid}));
 assert.equal(expectedTransition(expected,before,after),true);

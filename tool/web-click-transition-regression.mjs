@@ -67,5 +67,11 @@ for (const token of [
   assert.equal(worker.includes(token), true, `web.click settling invariant missing: ${token}`);
 }
 
+let completed=false;
+const late=await settleClickTransition({before,initialAfter:before,timeoutMs:30,pollMs:10,
+ capture:async()=>{await new Promise(r=>setTimeout(r,65));completed=true;return {...before,url:"https://example.test/late"};}});
+assert.equal(completed,true,"pending observation must finish before release");
+assert.equal(late.deadlineExceeded,true);assert.equal(late.settled,false);
+assert.deepEqual(late.transition,{});
 console.log("Web click revision/transition regression passed.");
 

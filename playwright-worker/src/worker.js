@@ -2879,7 +2879,7 @@ app.post('/click', guardedPost(async (req, res) => {
       verifyTransition: expected ? (a,b) => expectedTransition(expected,a,b) : verifiedClickTransition
     });
     const { after, transition } = settled;
-    const verified = expected ? expectedTransition(expected,before,after) : verifiedClickTransition(before, after);
+    const verified = settled.deadlineExceeded !== true && (expected ? expectedTransition(expected,before,after) : verifiedClickTransition(before, after));
     res.json({
       ok: verified,
       status: verified ? 'WEB_CLICK_TRANSITION_VERIFIED' : 'WEB_CLICK_POSTCONDITION_UNVERIFIED',

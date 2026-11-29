@@ -11,6 +11,7 @@ export async function settleSubmitPostcondition({
   readSnapshot,
   requireIdentity = false,
   expectedOutcome = null,
+  timeoutMs = 12000,
   maxAttempts = 12,
   intervalMs = 750,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -18,12 +19,19 @@ export async function settleSubmitPostcondition({
   if (typeof readSnapshot !== 'function') throw new TypeError('readSnapshot is required');
   const attempts = Math.min(16, Math.max(1, Number.isInteger(maxAttempts) ? maxAttempts : 12));
   const pause = Math.min(1500, Math.max(0, Number.isFinite(intervalMs) ? intervalMs : 750));
+  const deadline = performance.now() + Math.min(12000, Math.max(1, Number.isFinite(timeoutMs) ? timeoutMs : 12000));
   let latest = null;
   let lastError = null;
+  let observedAttempts = 0;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    if (attempt > 1) await sleep(pause);
+    if (attempt > 1) await sleep(Math.min(pause, Math.max(0, deadline-performance.now())));
+    if (performance.now() >= deadline) break;
     try {
+      // Do not race a pending capture and release worker admission early.
+      // Late evidence cannot verify an action, even if it matches.
+      observedAttempts++;
       const snapshot = await readSnapshot();
+      if (performance.now() >= deadline) { latest=null; lastError='observation-deadline-exceeded'; break; }
       if (!snapshot?.after) throw new Error('No page evidence');
       if (requireIdentity && !sameActionIdentity(before, snapshot.after)) {
         return { ok: false, status: 'WEB_SUBMIT_POSTCONDITION_UNVERIFIED', verified: false,
@@ -36,7 +44,7 @@ export async function settleSubmitPostcondition({
         visibleText: snapshot.visibleText,
         expectedOutcome
       });
-      latest = { ...result, after: snapshot.after, observationAttempts: attempt };
+      latest = { ...result, externalActionMayHaveOccurred:true, after: snapshot.after, observationAttempts: attempt };
       // A form may display stale validation text while the accepted submission
       // is still navigating to its confirmation screen. Only success is final.
       if (result.verified) return latest;
@@ -46,18 +54,19 @@ export async function settleSubmitPostcondition({
           retrySafe: false, externalActionMayHaveOccurred: true, observationAttempts: attempt,
           evidence: { kind: 'action-identity-lost' } };
       }
+      latest = null;
       lastError = String(error?.message || error).slice(0, 300);
     }
   }
   return latest
-    ? { ...latest, observationAttempts: attempts, ...(lastError ? { lastObservationError: lastError } : {}) }
+    ? { ...latest, observationAttempts: observedAttempts, ...(lastError ? { lastObservationError: lastError } : {}) }
     : {
         ok: false,
         status: 'WEB_SUBMIT_POSTCONDITION_UNVERIFIED',
         verified: false,
         retrySafe: false,
         externalActionMayHaveOccurred: true,
-        observationAttempts: attempts,
+        observationAttempts: observedAttempts,
         evidence: { kind: 'observation-unavailable', lastObservationError: lastError }
       };
 }
