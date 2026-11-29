@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import {mkdtemp,mkdir,readFile,readdir,symlink,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';import {join} from 'node:path';
+import {beginActionEvidence,finishActionEvidence,inspectActionEvidence} from '../playwright-worker/src/action-evidence.js';
+import {normalizeSubmitControl} from '../playwright-worker/src/submit-control.js';
+import {submitReviewBinding} from '../playwright-worker/src/expected-outcome.js';
+const root=await mkdtemp(join(tmpdir(),'action-journal-'));
+try{
+ const before={targetId:'a'.repeat(32),browserSessionId:'session',reviewHash:'review',pageRevision:'p',formRevision:'f'};
+ const binding={selector:'#private',expectedOutcome:{text:'secret-value'}};
+ const a=await beginActionEvidence({root,kind:'submit',before,binding,correlation:{taskId:'private-task'},receiptId:'private-receipt'});
+ const dir=join(root,'action-evidence'),files=await readdir(dir);
+ assert.deepEqual(files,[a.id+'.intent.json']);
+ const intent=await readFile(join(dir,files[0]),'utf8');
+ for(const value of ['secret-value','#private','private-task','private-receipt'])assert.equal(intent.includes(value),false);
+ assert.equal(JSON.parse(intent).automaticRetryAllowed,false);
+ const result=await finishActionEvidence(a,'verified');assert.equal(result.actionEvidenceId,a.id);
+ await assert.rejects(finishActionEvidence(a,'uncertain'));
+ const interrupted=await beginActionEvidence({root,kind:'click',before,binding,correlation:null});
+ assert.equal((await readdir(dir)).includes(interrupted.id+'.terminal.json'),false);
+ assert.deepEqual(await inspectActionEvidence(root,interrupted.id),{id:interrupted.id,disposition:'uncertain',terminalPresent:false,automaticRetryAllowed:false});
+ assert.deepEqual(await inspectActionEvidence(root,a.id),{id:a.id,disposition:'verified',terminalPresent:true,automaticRetryAllowed:false});
+ await assert.rejects(inspectActionEvidence(root,'../escape'));
+ const bad=join(root,'bad');await symlink(dir,bad,'dir');
+ await assert.rejects(beginActionEvidence({root:bad,kind:'click',before,binding}));
+ assert.deepEqual(normalizeSubmitControl({selector:' #submit '}),{selector:'#submit',text:'',nth:null});
+ for(const v of [{text:'x',selector:'#x'},{nth:-1},{nth:1.5}])assert.throws(()=>normalizeSubmitControl(v));
+ const one=submitReviewBinding(before,null,{descriptor:{selector:'#a'},fingerprint:'1'});
+ const two=submitReviewBinding(before,null,{descriptor:{selector:'#b'},fingerprint:'1'});
+ assert.notDeepEqual(one,two);
+ console.log('DURABLE_ACTION_AND_CONTROL_BINDING_FIXTURE_PASS');
+}finally{await rm(root,{recursive:true,force:true});}

@@ -21,7 +21,7 @@ assert.equal(
 
 // The visible attachment worker runs under a separate low-privilege system account.
 // CDP attach must never mkdir the already-existing, alex-owned Edge profile.
-const ensurePage = worker.slice(worker.indexOf("async function ensurePage()"), worker.indexOf("async function connectToExistingCdpEndpoint("));
+const ensurePage = worker.slice(worker.indexOf("async function ensurePage("), worker.indexOf("async function connectToExistingCdpEndpoint("));
 const externalAttach = ensurePage.indexOf("if (policy.externalVisibleChrome) {");
 const managedFallback = ensurePage.indexOf("if (!browser) {", externalAttach);
 const profileMkdir = ensurePage.indexOf("await mkdir(userDataDir, { recursive: true });");

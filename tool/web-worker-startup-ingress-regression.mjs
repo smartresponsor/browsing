@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync,writeFileSync,chmodSync,unlinkSync,symlinkSync,linkSync,rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { readWorkerIngressMarker } from '../playwright-worker/src/worker-ingress.js';
+import { createWorkerDrainController } from '../playwright-worker/src/worker-drain.js';
+const root=mkdtempSync(join(tmpdir(),'worker-ingress-'));
+const path=join(root,'marker'),uid=process.getuid(),generation='a'.repeat(32);
+const read=()=>readWorkerIngressMarker(path,uid);
+try{
+ assert.deepEqual(read(),{state:'open'});
+ writeFileSync(path,generation+'\n',{mode:0o644});chmodSync(path,0o644);
+ const first=createWorkerDrainController(read);
+ assert.equal(first.snapshot().status,'WORKER_DRAINED');
+ assert.equal(first.snapshot().ingressGeneration,generation);
+ assert.equal(first.beginOperation(),null);
+ assert.equal(first.resume().drained,true,'manual resume cannot override persistent marker');
+ assert.equal(createWorkerDrainController(read).beginOperation(),null,'restart must remain closed');
+ unlinkSync(path);
+ const release=first.beginOperation();assert.equal(typeof release,'function');
+ writeFileSync(path,generation+'\n',{mode:0o644});
+ assert.equal(first.snapshot().status,'WORKER_DRAINING');
+ assert.equal(first.beginOperation(),null);
+ release();release();assert.equal(first.snapshot().drained,true);
+ chmodSync(path,0o666);assert.equal(read().state,'unavailable');assert.equal(first.beginOperation(),null);
+ chmodSync(path,0o644);writeFileSync(path,Buffer.concat([Buffer.alloc(32,0xe1),Buffer.from('\n')]));
+ assert.equal(read().state,'unavailable');
+ unlinkSync(path);symlinkSync('/dev/null',path);assert.equal(read().state,'unavailable');unlinkSync(path);
+ writeFileSync(path,generation+'\n',{mode:0o644});linkSync(path,path+'.alias');
+ assert.equal(read().state,'unavailable');unlinkSync(path+'.alias');unlinkSync(path);
+ first.drain();assert.equal(first.beginOperation(),null);first.resume();
+ const again=first.beginOperation();assert.equal(typeof again,'function');again();
+ assert.equal(first.snapshot().activeOperations,0);
+ console.log('WORKER_PERSISTENT_STARTUP_INGRESS_PASS (filesystem + controller fixture)');
+}finally{rmSync(root,{recursive:true,force:true});}

@@ -6,6 +6,14 @@ const webExecutionCorrelationSchema = z.object({
   invocationId: z.string().min(1).max(200).optional(),
 }).strict();
 
+const expectedOutcomeSchema = z.object({
+  url: z.string().max(2048).url().refine(value => {
+    try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password; } catch { return false; }
+  }).optional(),
+  element: z.object({selector:z.string().min(1).max(500).refine(v=>!!v.trim()),
+    text:z.string().min(1).max(500).refine(v=>!!v.trim())}).strict(),
+}).strict().optional();
+
 function createWebCoreDomainToolDefinitions() {
   return Object.freeze([
     definition({
@@ -73,6 +81,7 @@ function createWebCoreDomainToolDefinitions() {
       description: 'Capture page identity, revisions, semantic form state, submit candidates, and optional review screenshot evidence.',
       inputSchema: z.object({
         screenshot: z.boolean().optional(),
+        actionEvidenceId: z.string().uuid().optional(),
       }).strict(),
     }),
     definition({
@@ -128,6 +137,7 @@ function createWebCoreDomainToolDefinitions() {
       access: 'write',
       description: 'Perform a revision-bound non-final click and verify the resulting transition.',
       inputSchema: z.object({
+        expectedOutcome: expectedOutcomeSchema,
         expectedTargetId: z.string().optional(),
         expectedPageRevision: z.string().optional(),
         expectedFormRevision: z.string().optional(),
@@ -211,7 +221,7 @@ function createWebCoreDomainToolDefinitions() {
       capabilityName: 'web.review_before_submit',
       access: 'write',
       description: 'Capture the exact pre-submit review revision and mint its one-time submit approval receipt.',
-      inputSchema: z.object({ browserSession: z.enum(['isolated', 'visible', 'background', 'grants']).optional() }).strict(),
+      inputSchema: z.object({ expectedOutcome: expectedOutcomeSchema, targetId:z.string().regex(/^[A-Fa-f0-9]{32}$/).optional(), text:z.string().optional(), selector:z.string().optional(), nth:z.number().int().nonnegative().optional(), browserSession: z.enum(['isolated', 'visible', 'background', 'grants']).optional() }).strict(),
     }),
     definition({
       canonicalName: 'web.form.submit',
@@ -221,6 +231,7 @@ function createWebCoreDomainToolDefinitions() {
       access: 'write',
       description: 'Perform the final submit only with explicit approval and exact revision/receipt binding, then verify or explicitly mark the postcondition uncertain.',
       inputSchema: z.object({
+        expectedOutcome: expectedOutcomeSchema,
         approved: z.boolean(),
         approvalText: z.string(),
         approvalReceiptId: z.string().min(1).optional(),

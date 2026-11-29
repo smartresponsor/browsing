@@ -205,5 +205,13 @@ for (const token of [
   assert.equal(source.includes(token), true, `Submit postcondition integration invariant missing: ${token}`);
 }
 
+let completed=false;
+const late=await settleSubmitPostcondition({before,timeoutMs:20,maxAttempts:2,
+ readSnapshot:async()=>{await new Promise(r=>setTimeout(r,50));completed=true;return {after:before,visibleText:"Successfully submitted"};}});
+assert.equal(completed,true,"pending observation must finish before release");
+assert.equal(late.verified,false);assert.equal(late.retrySafe,false);assert.equal(late.externalActionMayHaveOccurred,true);
+assert.equal(late.evidence.lastObservationError,"observation-deadline-exceeded");
+const stale=await settleSubmitPostcondition({before,maxAttempts:2,sleep:async()=>{},readSnapshot:(()=>{let i=0;return async()=>{if(++i===2)throw Error("lost");return {after:before,visibleText:"Please correct the errors below"};};})()});
+assert.equal(stale.status,"WEB_SUBMIT_POSTCONDITION_UNVERIFIED");
 console.log("Web submit postcondition regression passed.");
 

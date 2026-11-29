@@ -1,3 +1,6 @@
+import { sameActionIdentity } from './action-identity.js';
+import { expectedTransition } from './expected-outcome.js';
+
 /**
  * Observe a single already-triggered submit without ever repeating its mutation.
  * A transient SPA transition may reveal the confirmation several moments later.
@@ -6,6 +9,9 @@
 export async function settleSubmitPostcondition({
   before,
   readSnapshot,
+  requireIdentity = false,
+  expectedOutcome = null,
+  timeoutMs = 12000,
   maxAttempts = 12,
   intervalMs = 750,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -13,40 +19,59 @@ export async function settleSubmitPostcondition({
   if (typeof readSnapshot !== 'function') throw new TypeError('readSnapshot is required');
   const attempts = Math.min(16, Math.max(1, Number.isInteger(maxAttempts) ? maxAttempts : 12));
   const pause = Math.min(1500, Math.max(0, Number.isFinite(intervalMs) ? intervalMs : 750));
+  const deadline = performance.now() + Math.min(12000, Math.max(1, Number.isFinite(timeoutMs) ? timeoutMs : 12000));
   let latest = null;
   let lastError = null;
+  let observedAttempts = 0;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    if (attempt > 1) await sleep(pause);
+    if (attempt > 1) await sleep(Math.min(pause, Math.max(0, deadline-performance.now())));
+    if (performance.now() >= deadline) break;
     try {
+      // Do not race a pending capture and release worker admission early.
+      // Late evidence cannot verify an action, even if it matches.
+      observedAttempts++;
       const snapshot = await readSnapshot();
+      if (performance.now() >= deadline) { latest=null; lastError='observation-deadline-exceeded'; break; }
       if (!snapshot?.after) throw new Error('No page evidence');
+      if (requireIdentity && !sameActionIdentity(before, snapshot.after)) {
+        return { ok: false, status: 'WEB_SUBMIT_POSTCONDITION_UNVERIFIED', verified: false,
+          retrySafe: false, externalActionMayHaveOccurred: true, observationAttempts: attempt,
+          evidence: { kind: 'action-identity-lost' } };
+      }
       const result = classifySubmitPostcondition({
         before,
         after: snapshot.after,
-        visibleText: snapshot.visibleText
+        visibleText: snapshot.visibleText,
+        expectedOutcome
       });
-      latest = { ...result, after: snapshot.after, observationAttempts: attempt };
+      latest = { ...result, externalActionMayHaveOccurred:true, after: snapshot.after, observationAttempts: attempt };
       // A form may display stale validation text while the accepted submission
       // is still navigating to its confirmation screen. Only success is final.
       if (result.verified) return latest;
     } catch (error) {
+      if (requireIdentity && error?.webStatus === 'WEB_TARGET_STALE') {
+        return { ok: false, status: 'WEB_SUBMIT_POSTCONDITION_UNVERIFIED', verified: false,
+          retrySafe: false, externalActionMayHaveOccurred: true, observationAttempts: attempt,
+          evidence: { kind: 'action-identity-lost' } };
+      }
+      latest = null;
       lastError = String(error?.message || error).slice(0, 300);
     }
   }
   return latest
-    ? { ...latest, observationAttempts: attempts, ...(lastError ? { lastObservationError: lastError } : {}) }
+    ? { ...latest, observationAttempts: observedAttempts, ...(lastError ? { lastObservationError: lastError } : {}) }
     : {
         ok: false,
         status: 'WEB_SUBMIT_POSTCONDITION_UNVERIFIED',
         verified: false,
         retrySafe: false,
         externalActionMayHaveOccurred: true,
-        observationAttempts: attempts,
+        observationAttempts: observedAttempts,
         evidence: { kind: 'observation-unavailable', lastObservationError: lastError }
       };
 }
 
-export function classifySubmitPostcondition({ before, after, visibleText }) {
+export function classifySubmitPostcondition({ before, after, visibleText, expectedOutcome = null }) {
   const text = normalize(visibleText);
   const lower = text.toLowerCase();
 
@@ -99,6 +124,12 @@ export function classifySubmitPostcondition({ before, after, visibleText }) {
   // a distinct confirmation/thank-you route reached after the approved click.
   const reachedConfirmationRoute = Boolean(before?.url && after?.url && before.url !== after.url &&
     /\/(?:confirmation|thank-you|submitted)(?:[/?#]|$)/i.test(after.url));
+  if (expectedOutcome) {
+    const verified = expectedTransition(expectedOutcome,before,after);
+    return {ok:verified,verified,retrySafe:false,externalActionMayHaveOccurred:true,
+      status:verified?'WEB_SUBMIT_VERIFIED':'WEB_SUBMIT_POSTCONDITION_UNVERIFIED',
+      evidence:{kind:verified?'explicit-expected-outcome-observed':'explicit-expected-outcome-unverified'}};
+  }
   const confirmationMatch = confirmationPatterns.find(pattern =>
     pattern.test(lower) && (!pattern.test(beforeText) || reachedConfirmationRoute));
   if (confirmationMatch) {

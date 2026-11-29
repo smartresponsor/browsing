@@ -20,7 +20,7 @@ for (const token of [
   "await getPageTargetId(candidate) === String(targetId)",
   "revisionError('WEB_TARGET_STALE'",
   "status: 'WEB_TARGET_BOUND'",
-  "targetId: await getPageTargetId(page)",
+  "targetId: boundId,",
   "sendWebError(res, error, 'WEB_TARGET_BIND_FAILED')",
 ]) {
   assert.equal(worker.includes(token), true, `Exact target binding invariant missing: ${token}`);
@@ -64,5 +64,40 @@ sandbox.connectExternalVisibleChrome = async () => ({ connectedBrowser: recovere
 await assert.rejects(sandbox.runBind({ targetId }), error => error.webStatus === "WEB_TARGET_STALE");
 assert.equal(events.includes("recovered-closed"), true);
 assert.equal(sandbox.connectedBrowser, oldConnection);
-console.log("Web exact target binding regression passed.");
+// Execute both real source functions in the same sandbox: the native guard
+// must allow exact explicit bind recovery, not other operations.
+const ensureSource = worker.slice(worker.indexOf("async function ensurePage("), worker.indexOf("async function ", worker.indexOf("async function ensurePage(")+1));
+assert.ok(ensureSource.includes("exactReattachTargetId === verifiedTargetId"));
+const stale = mockPage("B".repeat(32));
+const admitted = mockPage(targetId);
+const original = {pages:()=>[stale]};
+const oldLive = {isConnected:()=>true,close:async()=>events.push("old-closed")};
+let reconnects=0;
+const guard={ok:true,evidence:{targetId}};
+const integrated={
+  browser:original,connectedBrowser:oldLive,page:stale,
+  visibleRequest:{getStore:()=>guard},
+  getPolicy:()=>({externalVisibleChrome:true}),
+  assertSessionWindow:async()=>{},
+  getPageTargetId:async p=>p.id,
+  getManagedUserDataDir:()=> "unused",
+  connectExternalVisibleChrome:async()=>{reconnects++;return {connectedBrowser:recoveredConnection,context:{pages:()=>[admitted]}};},
+  revisionError:(status,message)=>Object.assign(new Error(message),{webStatus:status}),
+};
+runInNewContext(ensureSource+"\n"+bindFunction+"\nthis.runBind=bindBrowserTarget;this.runEnsure=ensurePage;",integrated);
+await assert.rejects(integrated.runEnsure(),e=>e.webStatus==="WEB_TARGET_STALE");
+await assert.rejects(integrated.runEnsure({exactReattachTargetId:"C".repeat(32)}),e=>e.webStatus==="WEB_TARGET_STALE");
+assert.equal(reconnects,0);
+const recovered=await integrated.runBind({targetId});
+assert.equal(recovered.bound.targetId,targetId);
+assert.equal(reconnects,1);
+assert.equal(integrated.page,admitted);
+// A target that changes between selection and publication must not be bound.
+const drift=mockPage(targetId);
+drift.bringToFront=async()=>{drift.id="D".repeat(32);};
+sandbox.browser={pages:()=>[drift]};
+sandbox.connectedBrowser=oldConnection;
+await assert.rejects(sandbox.runBind({targetId}),e=>e.webStatus==="WEB_TARGET_STALE");
+assert.equal(sandbox.page,undefined);
+console.log("Web exact target binding regression passed (native guard, reattach, identity drift).");
 

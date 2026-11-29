@@ -1,3 +1,4 @@
+import { summarizeAttachInventory } from './attach-target-policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 
@@ -32,6 +33,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { timingSafeEqual } from 'node:crypto';
 import { createWorkerDrainController } from './worker-drain.js';
+import { readWorkerIngressMarker } from './worker-ingress.js';
 import { access, mkdir, readFile } from 'fs/promises';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -49,6 +51,10 @@ import {
   parseList
 } from './browser-policy.js';
 import { settleClickTransition } from './click-transition-settle.js';
+import { normalizeSubmitControl, bindSubmitControl, assertSubmitControl } from './submit-control.js';
+import { beginActionEvidence, finishActionEvidence, inspectActionEvidence } from './action-evidence.js';
+import { validateExpectedOutcome, submitReviewBinding, observeExpectedOutcome, assertFreshExpectation, expectedTransition } from './expected-outcome.js';
+import { sessionIdentity, requireActionIdentity, observedControlState, verifiedClickTransition, attemptedActionFailure } from './action-identity.js';
 import { createFillRateLimiter } from './fill-rate-limiter.js';
 import { evaluateLocatorBatches } from './dom-capture-batches.js';
 import { classifyVisibleFailure, failureEnvelope } from './failure-envelope.js';
@@ -544,6 +550,8 @@ function describeJobProfile(targetUrl) {
 }
 
 async function ensureNotChallenge(target, { allowLoginInspection = false, allowCaptchaServiceErrorInspection = false, allowConsentInspection = false } = {}) {
+  const boundaryTargetId = await getPageTargetId(target);
+  const boundaryUrl = target.url();
   const snapshot = await target.evaluate(() => {
     const title = document.title || '';
     const body = document.body?.innerText || '';
@@ -589,8 +597,15 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
       '[data-sitekey]'
     ].join(', '))).some(isVisible);
 
+    const hasInteractiveChallengeWidget = Array.from(document.querySelectorAll([
+      'iframe[src*="recaptcha" i][src*="bframe" i]',
+      'iframe[src*="hcaptcha" i][title*="challenge" i]',
+      'iframe[src*="challenges.cloudflare.com" i][title*="challenge" i]',
+      '[role="dialog"][aria-label*="captcha" i]'
+    ].join(', '))).some(isVisible);
     return {
       title,
+      hasInteractiveChallengeWidget,
       text: `${title}\n${body}`.slice(0, 4000),
       hasPasswordField: Array.from(document.querySelectorAll('input[type="password"]')).some(element => {
         if (!isVisible(element)) return false;
@@ -621,7 +636,7 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
     consentText: snapshot.consentText,
     alertDialogText: snapshot.alertDialogText,
   });
-  if (boundary?.type === 'captcha_service_unavailable' && snapshot.hasVisibleChallengeWidget) {
+  if ((boundary?.type === 'captcha_service_unavailable' && snapshot.hasVisibleChallengeWidget) || (!boundary && snapshot.hasInteractiveChallengeWidget === true)) {
     boundary = {
       type: 'captcha',
       requestedAction: 'Complete the visible human-verification challenge manually in the bound browser target.'
@@ -637,14 +652,24 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
   // consent and modal boundaries; do not block ordinary navigation on a footer warning.
   const nonBlockingLoaderWarning = boundary?.type === 'captcha_service_unavailable' && !snapshot.hasVisibleChallengeWidget;
   if (boundary && !(allowLoginInspection && boundary.type === 'login_required') && !(allowConsentInspection && boundary.type === 'consent_required') && !safeReadOnlyServiceInspection && !nonBlockingLoaderWarning) {
+    const finalTargetId = await getPageTargetId(target);
+    if (!/^[a-fA-F0-9]{32}$/.test(boundaryTargetId) || finalTargetId !== boundaryTargetId || target.isClosed() || target.url() !== boundaryUrl) {
+      throw revisionError('WEB_BOUNDARY_REINSPECTION_REQUIRED', 'Boundary target identity could not be confirmed.');
+    }
     throw revisionError(
       humanBoundaryErrorCode(boundary),
       'A human-action boundary was detected. Resolve it manually before Web resumes.',
       {
+        targetId: boundaryTargetId,
         boundary: {
+          targetId: boundaryTargetId,
           type: boundary.type,
           requestedAction: boundary.requestedAction,
-          targetUrl: target.url(),
+          targetUrl: boundaryUrl,
+          source: 'playwright-visible-dom',
+          observedAt: new Date().toISOString(),
+          visibleChallengeWidget: snapshot.hasVisibleChallengeWidget === true,
+          interactiveChallengeWidget: snapshot.hasInteractiveChallengeWidget === true,
           title: String(snapshot.title || '').slice(0, 300),
           resumeCondition: 'Re-run page capture or the intended Web operation after the human step is complete.'
         }
@@ -653,7 +678,7 @@ async function ensureNotChallenge(target, { allowLoginInspection = false, allowC
   }
 }
 
-async function ensurePage() {
+async function ensurePage({ exactReattachTargetId } = {}) {
   const policy = getPolicy();
   await assertSessionWindow(policy);
   const guard = visibleRequest.getStore();
@@ -742,7 +767,12 @@ async function ensurePage() {
         break;
       }
     }
-    if (!selected) throw revisionError('WEB_TARGET_STALE', 'Native-verified CDP target no longer belongs to the attached browser.');
+    if (!selected) {
+      // Only explicit bind may recover an exact target already admitted by the
+      // native guard. Other operations must stop, never reattach and replay.
+      if (policy.externalVisibleChrome && exactReattachTargetId === verifiedTargetId) return null;
+      throw revisionError('WEB_TARGET_STALE', 'Native-verified CDP target no longer belongs to the attached browser.');
+    }
     if (!guard.preserveActiveTarget) page = selected;
     return selected;
   }
@@ -1203,6 +1233,22 @@ function sendWebError(res, error, fallbackStatus = 'WEB_OPERATION_FAILED', corre
   });
 }
 
+async function captureBoundAction(target, options = {}, control = null, expected = null) {
+  const identity = { targetId: await getPageTargetId(target), browserSessionId: sessionIdentity(target.context()) };
+  requireActionIdentity(identity);
+  const url = target.url();
+  const artifact = await capturePageArtifact(target, options);
+  const controlState = control ? await control.evaluate(observedControlState).catch(() => null) : null;
+  const expectedObservation = await observeExpectedOutcome(target, expected);
+  const after = { targetId: await getPageTargetId(target), browserSessionId: sessionIdentity(target.context()) };
+  requireActionIdentity(identity, after);
+  requireActionIdentity(identity, { ...after, targetId: artifact.targetId });
+  if (target.isClosed() || target.url() !== url || artifact.url !== url) {
+    throw revisionError('WEB_TARGET_STALE', 'Page changed during action observation.');
+  }
+  return { ...artifact, ...after, controlState, expectedObservation };
+}
+
 async function capturePageArtifact(target, { screenshot = false, screenshotPrefix = 'capture', allowLoginInspection = false, allowCaptchaServiceErrorInspection = false, allowConsentInspection = false } = {}) {
   await ensureNotChallenge(target, { allowLoginInspection, allowCaptchaServiceErrorInspection, allowConsentInspection });
   const fields = await snapshotFields(target);
@@ -1251,7 +1297,7 @@ async function listBrowserTargets() {
 }
 
 async function bindBrowserTarget({ targetId, index, url, urlContains } = {}) {
-  await ensurePage();
+  await ensurePage({ exactReattachTargetId: targetId });
   const pages = browser ? browser.pages() : [];
   let selected = null;
 
@@ -1297,13 +1343,22 @@ async function bindBrowserTarget({ targetId, index, url, urlContains } = {}) {
     });
   }
 
+  const selectedId = await getPageTargetId(selected);
+  if (targetId && (selected.isClosed() || selectedId !== String(targetId))) {
+    throw revisionError('WEB_TARGET_STALE', 'Exact target identity changed before binding.', { targetId: String(targetId) });
+  }
   page = selected;
   await page.bringToFront().catch(() => {});
+  const boundId = await getPageTargetId(page);
+  if (targetId && (page.isClosed() || boundId !== String(targetId))) {
+    page = undefined;
+    throw revisionError('WEB_TARGET_STALE', 'Exact target identity changed during binding.', { targetId: String(targetId) });
+  }
   return {
     ok: true,
     status: 'WEB_TARGET_BOUND',
     bound: {
-      targetId: await getPageTargetId(page),
+      targetId: boundId,
       index: browser.pages().findIndex(item => item === page),
       url: page.url(),
       title: await page.title().catch(() => '')
@@ -1968,7 +2023,9 @@ app.use((req, res, next) => {
   return next();
 });
 
-const drainController = createWorkerDrainController();
+const drainController = createWorkerDrainController(() =>
+  process.platform === 'linux' && process.env.CONSOLE_MCP_VISIBLE_OS_LEASES === 'required'
+    ? readWorkerIngressMarker() : {state:'open'});
 const requiredDrainToken = String(process.env.BROWSER_MCP_WORKER_DRAIN_TOKEN || '');
 function authorizedDrainRequest(req) {
   if (requiredDrainToken.length < 32) return false;
@@ -1991,9 +2048,20 @@ app.post('/worker-drain-status', (req, res) => {
 const visibleRequest = new AsyncLocalStorage();
 let visibleOperationInFlight = false;
 let boundVisibleRuntime;
-const diagnosticRoutes = new Set(['/browser-status', '/health-full', '/shared-browser-status', '/connector-sync-plan', '/browser-cdp-targets', '/browser-targets', '/browser-cdp-verify-chatgpt-home', '/browser-cdp-cleanup-plan-chatgpt-home']);
+// Execute delegated calls under the same Console-owned kernel lease.
+const guardedRoutes = new Set(['/connector-sync-execute','/browser-bind','/open','/open-job','/chatgpt-snapshot','/page-capture','/page-capture-dom','/page-capture-form','/wait-for-ready','/inspect','/extract-form','/propose','/fill-after-approval','/upload-artifact','/click','/review-before-submit','/submit-after-approval']);
+const leaseRequired = () => process.platform === 'linux' && getPolicy().remoteDebuggingPort === 9223 && process.env.CONSOLE_MCP_VISIBLE_OS_LEASES === 'required';
+const diagnosticRoutes = new Set(['/browser-status', '/health-full', '/shared-browser-status', '/connector-sync-plan', '/browser-cdp-targets', '/browser-cdp-attach-admission', '/browser-targets', '/browser-cdp-verify-chatgpt-home', '/browser-cdp-cleanup-plan-chatgpt-home', '/action-evidence-status']);
 app.use(async (req, res, next) => {
   if (req.path === '/healthz') return next();
+  const delegated = req.path.startsWith('/lease-v1/');
+  if (delegated) {
+    if (!leaseRequired() || !parseBrowserWorkerToken()) return res.status(409).json({ok:false,status:'WEB_SHARED_LEASE_UNAVAILABLE',mutation_attempted:false});
+    req.url = req.url.slice('/lease-v1'.length);
+    if (!guardedRoutes.has(req.path)) return res.status(404).json({ok:false,status:'WEB_SHARED_LEASE_ROUTE_DENIED',mutation_attempted:false});
+  } else if (leaseRequired() && guardedRoutes.has(req.path)) {
+    return res.status(409).json({ok:false,status:'WEB_SHARED_LEASE_PROTOCOL_REQUIRED',mutation_attempted:false});
+  }
   if (diagnosticRoutes.has(req.path)) {
     const send = res.json.bind(res);
     res.json = body => send({ ...body, visibility_verified: false, user_interaction_ready: false });
@@ -2002,6 +2070,7 @@ app.use(async (req, res, next) => {
   if (['/browser-restart', '/browser-kill', '/open-fresh', '/browser-cdp-cleanup-chatgpt-home'].includes(req.path)) {
     return res.status(409).json({ ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', reason: 'RECOVERY_REQUIRES_CONSOLE_ORCHESTRATION', launches_browser: false });
   }
+  if (req.method !== 'POST' || !guardedRoutes.has(req.path)) return res.status(404).json({ok:false,status:'WEB_ROUTE_DENIED',mutation_attempted:false});
   const releaseDrainOperation = drainController.beginOperation();
   if (!releaseDrainOperation) return res.status(409).json({ ...failureEnvelope({ code: 'WEB_WORKER_DRAINING', message: 'Worker is draining.' }), mutation_attempted: false });
   if (visibleOperationInFlight) {
@@ -2009,8 +2078,20 @@ app.use(async (req, res, next) => {
     return res.status(409).json({ ...failureEnvelope({ code: 'WEB_VISIBLE_SESSION_BUSY', message: 'Visible session is owned by another operation.' }), mutation_attempted: false });
   }
   visibleOperationInFlight = true;
-  const release = () => { visibleOperationInFlight = false; releaseDrainOperation(); };
-  res.once('finish', release);
+  let lease;
+  let dispatched = false;
+  let released = false;
+  const release = async finalize => {
+    if (released) return;
+    released = true;
+    let releaseFailed = false;
+    try { if (lease?.ok) await lease.release(); }
+    catch { releaseFailed = true; }
+    try {
+      if (finalize) await finalize(releaseFailed);
+      if (releaseFailed) throw Error('WEB_SHARED_LEASE_RELEASE_UNVERIFIED');
+    } finally { visibleOperationInFlight = false; releaseDrainOperation(); }
+  };
   try {
     const correlationId = req.body?.correlation?.invocationId || randomUUID();
     const port = getPolicy().remoteDebuggingPort;
@@ -2034,10 +2115,30 @@ app.use(async (req, res, next) => {
       ? { ...observedBefore, reason: 'NATIVE_WINDOW_EVIDENCE_UNAVAILABLE' }
       : observedBefore;
     if (!before.ok) return res.status(409).json({ ...before, ...failureEnvelope({ code: classifyVisibleFailure(before), message: before.reason || before.status, targetId, evidence: before }), mutation_attempted: false });
+    if (delegated) {
+      const { acquireVisibleProcessLease, inspectVisibleProcessLeaseRoot } = await import(await resolveConsoleService('visible-browser-process-lock.js'));
+      const leaseRoot = inspectVisibleProcessLeaseRoot();
+      if (!leaseRoot || req.headers['x-console-browser-lease-root'] !== leaseRoot.identity) return res.status(409).json({ok:false,status:'WEB_SHARED_LEASE_ROOT_MISMATCH',mutation_attempted:false});
+      const { endpoint, browserInstance } = before.evidence;
+      if (endpoint !== 'http://127.0.0.1:9223' || !browserInstance) return res.status(409).json({ok:false,status:'WEB_SHARED_LEASE_UNAVAILABLE',mutation_attempted:false});
+      lease = await acquireVisibleProcessLease(JSON.stringify([endpoint,browserInstance]), 'browser', null);
+      if (!lease.ok) return res.status(409).json({ok:false,status:lease.reason,mutation_attempted:false});
+      const fresh = await inspectVisibleTarget({port,targetId:before.evidence.targetId,expected:before.evidence,correlationId,background});
+      if (!fresh.ok || !lease.isHeld() || inspectVisibleProcessLeaseRoot()?.identity !== leaseRoot.identity) return res.status(409).json({ok:false,status:'WEB_SHARED_LEASE_ADMISSION_LOST',mutation_attempted:false});
+    }
     if (req.path === '/browser-bind') req.body.targetId = before.evidence.targetId;
     const send = res.json.bind(res);
+    const state = { ...before, preserveActiveTarget, release, responsePending: false, send, responseBody: null };
     res.json = body => {
-      void (async () => {
+      if (!state.responsePending) {
+        state.responsePending = true;
+        state.responseBody = body;
+      }
+      return res;
+    };
+    state.completeResponse = async () => {
+      const body = state.responseBody;
+      try {
         let after;
         try {
           const activeTargetId = page && !page.isClosed() ? await getPageTargetId(page) : null;
@@ -2046,26 +2147,88 @@ app.use(async (req, res, next) => {
             ? await grantsPolicy.inspectGrantsTarget({ targetId: afterId, expected: before.evidence })
             : await inspectVisibleTarget({ port, targetId: afterId, expected: before.evidence, correlationId, background });
         } catch { after = { ...before, ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', reason: 'POST_OPERATION_VISIBILITY_UNKNOWN', visibility_verified: false, user_interaction_ready: false }; }
+        if (lease?.ok && !lease.isHeld()) after = { ...after, ok:false, status:'WEB_SHARED_LEASE_LOST', visibility_verified:false, user_interaction_ready:false };
         if (after.ok && !preserveActiveTarget) boundVisibleRuntime = after.evidence;
-        send({ ...body, ...(after.ok ? {} : { ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', outcome_unknown: true, automatic_retry_allowed: false }), visible_session: after });
-      })().catch(() => send({ ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', reason: 'POST_OPERATION_VISIBILITY_UNKNOWN', outcome_unknown: true, automatic_retry_allowed: false })).finally(release);
-      return res;
+        state.responseBody = { ...body, ...(after.ok ? {} : { ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', outcome_unknown: true, automatic_retry_allowed: false }), visible_session: after };
+      } catch {
+        state.responseBody = { ok: false, status: 'WEB_VISIBLE_SESSION_REQUIRED', reason: 'POST_OPERATION_VISIBILITY_UNKNOWN', outcome_unknown: true, automatic_retry_allowed: false };
+      }
     };
-    return visibleRequest.run({ ...before, preserveActiveTarget }, next);
+    dispatched = true;
+    return visibleRequest.run(state, next);
   } catch (error) {
     return res.status(409).json({ ...failureEnvelope({ code: 'WEB_VISIBLE_SESSION_REQUIRED', message: normalizeError(error), evidence: { reason: 'VISIBILITY_UNKNOWN' } }), mutation_attempted: false });
-  }
+  } finally { if (!dispatched) await release(); }
 });
 
-app.post('/browser-status', async (_req, res) => {
+// Await the actual handler and asynchronous postcondition, not HTTP connection events.
+const guardedPost = handler => async (req, res) => {
+  const state = visibleRequest.getStore();
+  if (!state) {
+    // Diagnostic CDP consumers are operations too. Count actual handler
+    // completion, not response publication or HTTP disconnect.
+    if (!diagnosticRoutes.has(req.path)) return res.status(404).json({ok:false,status:'WEB_ROUTE_DENIED',mutation_attempted:false});
+    const releaseDiagnostic = drainController.beginOperation();
+    if (!releaseDiagnostic) return res.status(409).json({ok:false,status:'WEB_WORKER_DRAINING',mutation_attempted:false});
+    try { await handler(req, res); }
+    catch { if (!res.destroyed && !res.headersSent) res.status(409).json({ok:false,status:'WEB_WORKER_OPERATION_FAILED',outcome_unknown:true,automatic_retry_allowed:false}); }
+    finally { releaseDiagnostic(); }
+    return;
+  }
+  let failure;
+  try {
+    await handler(req, res);
+    if (state.responsePending) await state.completeResponse();
+    else failure = 'WEB_WORKER_RESPONSE_UNVERIFIED';
+  } catch {
+    failure = 'WEB_WORKER_OPERATION_FAILED';
+  } finally {
+    try {
+      await state.release(async releaseFailed => {
+        if(releaseFailed) failure='WEB_SHARED_LEASE_RELEASE_UNVERIFIED';
+        if(!state.actionEvidence) return;
+        const body=state.responseBody??{};
+        const disposition=!state.actionAttempted?'not_attempted':
+          !failure && body.ok===true && body.verified===true && body.visible_session?.ok===true && body.outcome_unknown!==true?'verified':
+          !failure && body.visible_session?.ok===true && body.status==='WEB_SUBMIT_VALIDATION_FAILED'?'validation_failed':'uncertain';
+        try {
+          const ref=await finishActionEvidence(state.actionEvidence,disposition);
+          state.responseBody={...body,...ref,actionEvidenceScope:'worker',automatic_retry_allowed:false};
+        } catch {
+          failure='WEB_ACTION_EVIDENCE_TERMINAL_UNVERIFIED';
+          state.responseBody={...body,actionEvidenceId:state.actionEvidence.id,actionEvidenceTerminalUnverified:true};
+        }
+      });
+    } catch { failure = failure??'WEB_SHARED_LEASE_RELEASE_UNVERIFIED'; }
+  }
+  // A successful response cannot escape before handler, postcondition and
+  // lease release are all confirmed. Disconnect still follows the same cleanup.
+  if (!res.destroyed && !res.headersSent) {
+    if (failure) res.status(409);
+    state.send(failure ? {ok:false,status:failure,outcome_unknown:true,automatic_retry_allowed:false, ...(state.actionEvidence?{actionEvidenceId:state.actionEvidence.id,actionEvidenceScope:'worker',mutation_attempted:state.actionAttempted===true}: {})} : state.responseBody);
+  }
+};
+
+// Evidence lookup is an authenticated filesystem diagnostic; no CDP or browser lease.
+app.post('/action-evidence-status', guardedPost(async (req,res)=>{
+  if(!parseBrowserWorkerToken()||Object.keys(req.body??{}).some(k=>k!=='actionEvidenceId'))return res.status(403).json({ok:false,status:'WEB_ACTION_EVIDENCE_LOOKUP_DENIED',automatic_retry_allowed:false});
+  try {
+    const observation=await inspectActionEvidence(getPolicy().approvalReceiptRoot,req.body?.actionEvidenceId);
+    res.json({ok:true,status:'WEB_ACTION_EVIDENCE_OBSERVED',actionEvidenceScope:'worker',...observation,automatic_retry_allowed:false});
+  } catch {
+    res.status(409).json({ok:false,status:'WEB_ACTION_EVIDENCE_UNAVAILABLE',outcome_unknown:true,automatic_retry_allowed:false});
+  }
+}));
+
+app.post('/browser-status', guardedPost(async (_req, res) => {
   try {
     res.json(await getBrowserStatus());
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-restart', async (req, res) => {
+app.post('/browser-restart', guardedPost(async (req, res) => {
   try {
     const force = req.body?.force === true;
     const reopen = req.body?.reopen !== false;
@@ -2074,9 +2237,9 @@ app.post('/browser-restart', async (req, res) => {
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-kill', async (req, res) => {
+app.post('/browser-kill', guardedPost(async (req, res) => {
   try {
     const policy = getPolicy();
     const reason = String(req.body?.reason || '').slice(0, 200);
@@ -2095,49 +2258,59 @@ app.post('/browser-kill', async (req, res) => {
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/health-full', async (_req, res) => {
+app.post('/health-full', guardedPost(async (_req, res) => {
   try {
     res.json(await getFullHealthStatus());
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/shared-browser-status', async (_req, res) => {
+app.post('/shared-browser-status', guardedPost(async (_req, res) => {
   try {
     res.json(await getSharedBrowserRuntimeStatus());
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/connector-sync-plan', async (req, res) => {
+app.post('/connector-sync-plan', guardedPost(async (req, res) => {
   try {
     res.json(planWebConnectorRefresh({ connectorName: req.body?.connectorName, connectorId: req.body?.connectorId, timeoutMs: req.body?.timeoutMs }));
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/connector-sync-execute', async (req, res) => {
+app.post('/connector-sync-execute', guardedPost(async (req, res) => {
   try {
     res.json(await executeWebConnectorRefresh({ confirmRefresh: req.body?.confirmRefresh === true || req.body?.confirmSync === true, connectorName: req.body?.connectorName, connectorId: req.body?.connectorId, timeoutMs: req.body?.timeoutMs }));
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-cdp-targets', async (_req, res) => {
+app.post('/browser-cdp-targets', guardedPost(async (_req, res) => {
   try {
     res.json(await listRawCdpTargets(getPolicy()));
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-cdp-verify-chatgpt-home', async (req, res) => {
+app.post('/browser-cdp-attach-admission', guardedPost(async (_req, res) => {
+  try {
+    const inventory = await listRawCdpTargets(getPolicy());
+    const result = summarizeAttachInventory(inventory);
+    return res.status(result.ok ? 200 : 409).json(result);
+  } catch {
+    return res.status(409).json(summarizeAttachInventory(null));
+  }
+}));
+
+app.post('/browser-cdp-verify-chatgpt-home', guardedPost(async (req, res) => {
   try {
     const inventory = await listRawCdpTargets(getPolicy());
     const timeoutMs = Number.isInteger(req.body?.timeoutMs) ? Math.min(Math.max(req.body.timeoutMs, 250), 10000) : 5000;
@@ -2166,9 +2339,9 @@ app.post('/browser-cdp-verify-chatgpt-home', async (req, res) => {
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-cdp-cleanup-plan-chatgpt-home', async (req, res) => {
+app.post('/browser-cdp-cleanup-plan-chatgpt-home', guardedPost(async (req, res) => {
   try {
     res.json(await buildChatGptHomeCleanupPlan(getPolicy(), {
       maxVerify: req.body?.maxVerify,
@@ -2178,9 +2351,9 @@ app.post('/browser-cdp-cleanup-plan-chatgpt-home', async (req, res) => {
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-cdp-cleanup-chatgpt-home', async (req, res) => {
+app.post('/browser-cdp-cleanup-chatgpt-home', guardedPost(async (req, res) => {
   try {
     res.json(await cleanupChatGptHomeTargets(getPolicy(), {
       confirmCleanup: req.body?.confirmCleanup === true,
@@ -2191,17 +2364,17 @@ app.post('/browser-cdp-cleanup-chatgpt-home', async (req, res) => {
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-targets', async (_req, res) => {
+app.post('/browser-targets', guardedPost(async (_req, res) => {
   try {
     res.json(await listBrowserTargets());
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
-app.post('/browser-bind', async (req, res) => {
+app.post('/browser-bind', guardedPost(async (req, res) => {
   try {
     res.json(await bindBrowserTarget({
       targetId: typeof req.body?.targetId === 'string' ? req.body.targetId.trim() : undefined,
@@ -2212,9 +2385,9 @@ app.post('/browser-bind', async (req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_TARGET_BIND_FAILED');
   }
-});
+}));
 
-app.post('/open-fresh', async (req, res) => {
+app.post('/open-fresh', guardedPost(async (req, res) => {
   try {
     const policy = getPolicy();
     const requestedUrl = String(req.body?.url || '').trim();
@@ -2247,9 +2420,9 @@ app.post('/open-fresh', async (req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_OPEN_FRESH_FAILED');
   }
-});
+}));
 
-app.post('/open', async (req, res) => {
+app.post('/open', guardedPost(async (req, res) => {
   try {
     const policy = getPolicy();
     const target = await ensurePage();
@@ -2277,9 +2450,9 @@ app.post('/open', async (req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_OPEN_FAILED');
   }
-});
+}));
 
-app.post('/open-job', async (req, res) => {
+app.post('/open-job', guardedPost(async (req, res) => {
   try {
     const policy = getPolicy();
     const target = await ensurePage();
@@ -2303,9 +2476,9 @@ app.post('/open-job', async (req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_OPEN_JOB_FAILED');
   }
-});
+}));
 
-app.post('/chatgpt-snapshot', async (_req, res) => {
+app.post('/chatgpt-snapshot', guardedPost(async (_req, res) => {
   try {
     const target = await ensurePage();
     await target.bringToFront().catch(() => {});
@@ -2313,11 +2486,11 @@ app.post('/chatgpt-snapshot', async (_req, res) => {
   } catch (error) {
     res.status(409).json({ ok: false, error: normalizeError(error) });
   }
-});
+}));
 
 // Legacy aliases remain accepted for an already-running Console MCP connector.
 // New canonical definitions route DOM/form capture through /page-capture.
-app.post(['/page-capture', '/page-capture-dom', '/page-capture-form'], async (req, res) => {
+app.post(['/page-capture', '/page-capture-dom', '/page-capture-form'], guardedPost(async (req, res) => {
   try {
     const captureView = req.path === '/page-capture-dom' ? 'dom'
       : req.path === '/page-capture-form' ? 'form' : req.body?.captureView;
@@ -2370,9 +2543,9 @@ app.post(['/page-capture', '/page-capture-dom', '/page-capture-form'], async (re
   } catch (error) {
     sendWebError(res, error, 'WEB_PAGE_CAPTURE_FAILED');
   }
-});
+}));
 
-app.post('/wait-for-ready', async (req, res) => {
+app.post('/wait-for-ready', guardedPost(async (req, res) => {
   try {
     const target = await ensurePage();
     const allowedStates = new Set(['domcontentloaded', 'load', 'networkidle', 'selector-visible', 'selector-attached', 'mutation-quiet']);
@@ -2386,9 +2559,9 @@ app.post('/wait-for-ready', async (req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_READINESS_WAIT_FAILED');
   }
-});
+}));
 
-app.post('/inspect', async (_req, res) => {
+app.post('/inspect', guardedPost(async (_req, res) => {
   try {
     const target = await ensurePage();
     await ensureNotChallenge(target, { allowLoginInspection: true });
@@ -2402,9 +2575,9 @@ app.post('/inspect', async (_req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_INSPECT_FAILED');
   }
-});
+}));
 
-app.post('/extract-form', async (_req, res) => {
+app.post('/extract-form', guardedPost(async (_req, res) => {
   try {
     const target = await ensurePage();
     await ensureNotChallenge(target, { allowLoginInspection: true });
@@ -2417,9 +2590,9 @@ app.post('/extract-form', async (_req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_FORM_EXTRACT_FAILED');
   }
-});
+}));
 
-app.post('/propose', async (req, res) => {
+app.post('/propose', guardedPost(async (req, res) => {
   try {
     const policy = getPolicy();
     const target = await ensurePage();
@@ -2459,9 +2632,9 @@ app.post('/propose', async (req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_PROPOSAL_FAILED');
   }
-});
+}));
 
-app.post('/fill-after-approval', async (req, res) => {
+app.post('/fill-after-approval', guardedPost(async (req, res) => {
   const correlation = normalizeExecutionCorrelation(req.body);
   let quotaReservation = null;
   let fillMutationAttempted = false;
@@ -2548,9 +2721,9 @@ app.post('/fill-after-approval', async (req, res) => {
     }
     sendWebError(res, error, 'WEB_FORM_MUTATION_FAILED', correlation);
   }
-});
+}));
 
-app.post('/upload-artifact', async (req, res) => {
+app.post('/upload-artifact', guardedPost(async (req, res) => {
   const correlation = normalizeExecutionCorrelation(req.body);
   try {
     const policy = getPolicy();
@@ -2630,18 +2803,22 @@ app.post('/upload-artifact', async (req, res) => {
   } catch (error) {
     sendWebError(res, error, 'WEB_UPLOAD_FAILED', correlation);
   }
-});
+}));
 
-app.post('/click', async (req, res) => {
+app.post('/click', guardedPost(async (req, res) => {
   const correlation = normalizeExecutionCorrelation(req.body);
+  let actionAttempted = false;
+  let evidence = null;
   try {
+    const expected = validateExpectedOutcome(req.body?.expectedOutcome);
     const target = await ensurePage();
     const text = String(req.body?.text || '').trim();
     const selector = String(req.body?.selector || '').trim();
     const nth = Number.isInteger(req.body?.nth) && req.body.nth >= 0 ? req.body.nth : 0;
     const googleSso = isSafeGoogleSsoTrigger({ text, selector, nth });
     await ensureNotChallenge(target, { allowLoginInspection: googleSso });
-    const before = await capturePageArtifact(target, { screenshot: false, allowLoginInspection: googleSso });
+    const before = await captureBoundAction(target, { screenshot: false, allowLoginInspection: googleSso }, null, expected);
+    assertFreshExpectation(expected, before);
     assertExpectedRevisions(expectedRevisionsFromBody(req.body), before);
     if (!text && !selector) {
       throw revisionError('WEB_CLICK_TARGET_REQUIRED', 'Either text or selector is required for click.');
@@ -2661,18 +2838,56 @@ app.post('/click', async (req, res) => {
       throw revisionError('WEB_FIELD_NOT_FOUND', 'Click target was not found at the requested index.', { count, nth, selector: selector || null, text: text || null });
     }
     await locator.nth(nth).evaluate(node => node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }));
-    await locator.nth(nth).click();
+    const control = locator.nth(nth);
+    // Retain the exact element handle only for the observation lifetime;
+    // a replacement locator must never prove this control's transition.
+    const handle = await control.elementHandle();
+    if (!handle) throw revisionError('WEB_FIELD_NOT_FOUND', 'Click control unavailable.');
+    try {
+    const actualControl = await handle.evaluate(node=>{
+      const control=node.closest('button,input,a,[role="button"]')??node;
+      return {text:[control.innerText,control.getAttribute('aria-label'),control.getAttribute('title'),control.value].filter(Boolean).join(' '),type:control.form&&control.type==='submit'?'submit':control.getAttribute('type')};
+    });
+    if(classifyFinalActionCandidate(actualControl))throw revisionError('WEB_FINAL_ACTION_REQUIRES_SUBMIT_TOOL','Final submit or destructive controls require the submit tool.');
+    const stateBefore = await handle.evaluate(observedControlState);
+    requireActionIdentity(before, { targetId: await getPageTargetId(target), browserSessionId: sessionIdentity(target.context()) });
+    before.controlState = stateBefore;
+    if (expected) {
+      const fresh = await captureBoundAction(target, { screenshot:false, allowLoginInspection:googleSso }, handle, expected);
+      requireActionIdentity(before,fresh);
+      assertExpectedRevisions({targetId:before.targetId,pageRevision:before.pageRevision,formRevision:before.formRevision},fresh);
+      assertFreshExpectation(expected,fresh);
+      before.expectedObservation = fresh.expectedObservation;
+      before.controlState = fresh.controlState;
+    }
+    evidence = await beginActionEvidence({root:getPolicy().approvalReceiptRoot,kind:'click',before,binding:{selector,text,nth,expected},correlation,actionId:req.body?.actionEvidenceId});
+    const state=visibleRequest.getStore();state.actionEvidence=evidence;
+    const finalBefore=await captureBoundAction(target,{screenshot:false,allowLoginInspection:googleSso},handle,expected);
+    requireActionIdentity(before,finalBefore);
+    assertExpectedRevisions({targetId:before.targetId,pageRevision:before.pageRevision,formRevision:before.formRevision},finalBefore);
+    assertFreshExpectation(expected,finalBefore);
+    const finalControl=await handle.evaluate(node=>{
+      const control=node.closest('button,input,a,[role="button"]')??node;
+      return {text:[control.innerText,control.getAttribute('aria-label'),control.getAttribute('title'),control.value].filter(Boolean).join(' '),type:control.form&&control.type==='submit'?'submit':control.getAttribute('type')};
+    });
+    if(classifyFinalActionCandidate(finalControl))throw revisionError('WEB_FINAL_ACTION_REQUIRES_SUBMIT_TOOL','Final submit or destructive controls require the submit tool.');
+    before.expectedObservation=finalBefore.expectedObservation;
+    before.controlState=finalBefore.controlState;
+    state.actionAttempted=true;actionAttempted = true;
+    await handle.click();
     await target.bringToFront().catch(() => {});
     await target.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
     await ensureNotChallenge(target, { allowLoginInspection: googleSso });
-    const initialAfter = await capturePageArtifact(target, { screenshot: false, allowLoginInspection: googleSso });
+    const initialAfter = await captureBoundAction(target, { screenshot: false, allowLoginInspection: googleSso }, handle, expected);
     const settled = await settleClickTransition({
       before,
       initialAfter,
-      capture: () => capturePageArtifact(target, { screenshot: false, allowLoginInspection: googleSso })
+      capture: () => captureBoundAction(target, { screenshot: false, allowLoginInspection: googleSso }, handle, expected),
+      requireIdentity: true,
+      verifyTransition: expected ? (a,b) => expectedTransition(expected,a,b) : verifiedClickTransition
     });
     const { after, transition } = settled;
-    const verified = Object.values(transition).some(Boolean);
+    const verified = settled.deadlineExceeded !== true && (expected ? expectedTransition(expected,before,after) : verifiedClickTransition(before, after));
     res.json({
       ok: verified,
       status: verified ? 'WEB_CLICK_TRANSITION_VERIFIED' : 'WEB_CLICK_POSTCONDITION_UNVERIFIED',
@@ -2704,18 +2919,31 @@ app.post('/click', async (req, res) => {
         ? 'Continue from the returned target/page/form revisions.'
         : 'Inspect the current page before deciding the next action. Do not automatically repeat the click.'
     });
+    } finally { await handle.dispose().catch(() => {}); }
   } catch (error) {
+    if (actionAttempted) {
+      return res.status(409).json(attemptedActionFailure('click', correlation));
+    }
     sendWebError(res, error, 'WEB_CLICK_FAILED', correlation);
   }
-});
+}));
 
-app.post('/review-before-submit', async (_req, res) => {
+app.post('/review-before-submit', guardedPost(async (req, res) => {
+  let selected = null;
   try {
     const policy = getPolicy();
     const target = await ensurePage();
     await ensureNotChallenge(target);
-    const artifact = await capturePageArtifact(target, { screenshot: true, screenshotPrefix: 'review' });
-    const reviewPayloadHash = approvalPayloadHash(hashStableJson, { reviewHash: artifact.reviewHash });
+    const expected = validateExpectedOutcome(req.body?.expectedOutcome);
+    const artifact = await captureBoundAction(target, { screenshot: true, screenshotPrefix: 'review' }, null, expected);
+    assertFreshExpectation(expected, artifact);
+    selected = await bindSubmitControl(target,normalizeSubmitControl(req.body));
+    const fresh = await captureBoundAction(target,{screenshot:false},null,expected);
+    requireActionIdentity(artifact,fresh);
+    if (artifact.reviewHash !== fresh.reviewHash) throw revisionError('WEB_APPROVAL_STALE','Review changed during control binding.');
+    assertFreshExpectation(expected,fresh);
+    await assertSubmitControl(target,selected);
+    const reviewPayloadHash = approvalPayloadHash(hashStableJson, submitReviewBinding(artifact,expected,selected.binding));
     const approvalReceipt = await createApprovalReceipt({
       root: policy.approvalReceiptRoot,
       kind: 'submit',
@@ -2729,36 +2957,43 @@ app.post('/review-before-submit', async (_req, res) => {
       ...artifact,
       status: 'WEB_REVIEW_READY',
       reviewPayloadHash,
+      expectedOutcome: expected,
+      submitControl: selected.binding,
       approvalReceipt,
       message: 'Review manually before submit. Approve only this exact review receipt/revision before final submit.'
     });
   } catch (error) {
     sendWebError(res, error, 'WEB_REVIEW_CAPTURE_FAILED');
-  }
-});
+  } finally {await selected?.handle.dispose().catch(()=>{});}
+}));
 
-app.post('/submit-after-approval', async (req, res) => {
+app.post('/submit-after-approval', guardedPost(async (req, res) => {
   const correlation = normalizeExecutionCorrelation(req.body);
+  let actionAttempted = false;
+  let selected = null;
+  let evidence = null;
   try {
     const policy = getPolicy();
+    const expected = validateExpectedOutcome(req.body?.expectedOutcome);
     const approved = req.body?.approved === true;
     const approvalText = String(req.body?.approvalText || '');
 
-    if (policy.requireApprovalForSubmit && (!approved || approvalText !== 'SUBMIT')) {
+    if (!approved || approvalText !== 'SUBMIT') {
       throw revisionError('WEB_APPROVAL_REQUIRED', 'Explicit approvalText=SUBMIT is required for final submit actions.');
     }
 
     const target = await ensurePage();
     await ensureNotChallenge(target);
-    const before = await capturePageArtifact(target, { screenshot: false });
+    const before = await captureBoundAction(target, { screenshot: false }, null, expected);
+    assertFreshExpectation(expected,before);
     assertExpectedRevisions(expectedRevisionsFromBody(req.body), before);
     const expectedReviewHash = String(req.body?.reviewHash || '').trim();
     if (expectedReviewHash && expectedReviewHash !== before.reviewHash) {
       throw revisionError('WEB_APPROVAL_STALE', 'Current page review revision does not match the approved review artifact. Capture a fresh review artifact before submitting.', { expectedReviewHash, actualReviewHash: before.reviewHash });
     }
-    const reviewPayloadHash = approvalPayloadHash(hashStableJson, { reviewHash: before.reviewHash });
-    const approvalReceipt = policy.requireApprovalReceiptForSubmit
-      ? await consumeApprovalReceipt({
+    selected = await bindSubmitControl(target,normalizeSubmitControl(req.body));
+    const reviewPayloadHash = approvalPayloadHash(hashStableJson, submitReviewBinding(before,expected,selected.binding));
+    const approvalReceipt = await consumeApprovalReceipt({
           root: policy.approvalReceiptRoot,
           id: req.body?.approvalReceiptId,
           kind: 'submit',
@@ -2766,42 +3001,37 @@ app.post('/submit-after-approval', async (req, res) => {
           pageRevision: before.pageRevision,
           formRevision: before.formRevision,
           payloadHash: reviewPayloadHash
-        })
-      : null;
+        });
 
-    const text = String(req.body?.text || '').trim();
-    const selector = String(req.body?.selector || '').trim();
-    const nth = Number.isInteger(req.body?.nth) && req.body.nth >= 0 ? req.body.nth : 0;
-    let locator;
-    if (selector) {
-      locator = target.locator(selector);
-    } else if (text) {
-      locator = target.getByRole('button', { name: text, exact: true });
-      if (await locator.count() === 0) {
-        locator = target.getByRole('link', { name: text, exact: true });
-      }
-      if (await locator.count() === 0) {
-        locator = target.getByText(text, { exact: true });
-      }
-    } else {
-      locator = target.locator('button[type="submit"], input[type="submit"]').first();
-    }
-
-    const count = await locator.count();
-    if (count <= nth) {
-      throw new Error(`Submit target not found. Matches: ${count}. Requested index: ${nth}.`);
-    }
-
-    await locator.nth(nth).click();
+    const {text,selector,nth} = selected.binding.descriptor;
+    const fresh = await captureBoundAction(target,{screenshot:false},null,expected);
+    requireActionIdentity(before,fresh);
+    if (fresh.reviewHash !== before.reviewHash) throw revisionError('WEB_APPROVAL_STALE','Review changed before mutation.');
+    assertFreshExpectation(expected,fresh);
+    before.expectedObservation = fresh.expectedObservation;
+    await assertSubmitControl(target,selected);
+    evidence = await beginActionEvidence({root:policy.approvalReceiptRoot,kind:'submit',before,binding:submitReviewBinding(before,expected,selected.binding),correlation,receiptId:approvalReceipt.id,actionId:req.body?.actionEvidenceId});
+    visibleRequest.getStore().actionEvidence=evidence;
+    const finalReview = await captureBoundAction(target,{screenshot:false},null,expected);
+    requireActionIdentity(before,finalReview);
+    if (finalReview.reviewHash !== before.reviewHash) throw revisionError('WEB_APPROVAL_STALE','Review changed after evidence publication.');
+    assertFreshExpectation(expected,finalReview);
+    before.expectedObservation = finalReview.expectedObservation;
+    await assertSubmitControl(target,selected);
+    visibleRequest.getStore().actionAttempted=true;actionAttempted = true;
+    await selected.handle.click();
     await target.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {});
     await ensureNotChallenge(target);
     const postcondition = await settleSubmitPostcondition({
       before,
+      requireIdentity: true,
+      expectedOutcome: expected,
       readSnapshot: async () => {
         // Capture the URL, form and visible text together. A delayed SPA
         // redirect must not mix a pre-navigation artifact with post-navigation
         // confirmation text from a different document.
-        const after = await capturePageArtifact(target, { screenshot: false });
+        const after = await captureBoundAction(target, { screenshot: false }, null, expected);
+        requireActionIdentity(before, after);
         return { after, visibleText: after.visibleText };
       }
     });
@@ -2821,9 +3051,12 @@ app.post('/submit-after-approval', async (req, res) => {
         : 'Inspect the current page and resolve validation or confirmation uncertainty. Do not automatically repeat submit.'
     });
   } catch (error) {
+    if (actionAttempted) {
+      return res.status(409).json(attemptedActionFailure('submit', correlation));
+    }
     sendWebError(res, error, 'WEB_SUBMIT_FAILED', correlation);
-  }
-});
+  } finally {await selected?.handle.dispose().catch(()=>{});}
+}));
 
 async function listManagedBrowserProcesses(policy = getPolicy()) {
   if (process.platform !== 'win32') {
@@ -2947,6 +3180,15 @@ function sanitizeProcessInfo(item) {
   };
 }
 
+// Resolve the exact shared Console module only in the managed paired runtime.
+if (process.platform === 'linux' && process.env.CONSOLE_MCP_VISIBLE_OS_LEASES === 'required') {
+  const { startMaintenanceDiagnosticPublisher } = await import(await resolveConsoleService('maintenance-diagnostic-publisher.js'));
+  startMaintenanceDiagnosticPublisher('worker', () => {
+    const s = drainController.snapshot();
+    return { protocol: s.ingressProtocol, state: s.ingressState, generation: s.ingressGeneration,
+      activeCount: s.activeOperations, drained: s.drained };
+  });
+}
 const port = Number(process.env.PORT || process.env.BROWSER_MCP_WORKER_PORT || DEFAULT_WORKER_PORT);
 app.listen(port, '127.0.0.1', () => {
   console.log(`Web browser worker listening on http://127.0.0.1:${port}`);

@@ -26,6 +26,13 @@ const allowedLegacyRoutes = new Set(['/page-capture-dom', '/page-capture-form'])
 // The administrative route requires both the worker bearer credential and a
 // separate high-entropy drain token and must never be registered via MCP.
 const adminRoutes = new Set(['/worker-drain-status']);
+// Console-owned durable action reconciliation is a token-gated transport
+// protocol, not an independently advertised Web domain capability.
+const internalProtocolRoutes = new Set(['/action-evidence-status']);
+assert.ok(workerSource.includes("app.post('/action-evidence-status', guardedPost"));
+assert.ok(workerSource.includes("!parseBrowserWorkerToken()||Object.keys(req.body??{}).some(k=>k!=='actionEvidenceId')"));
+assert.ok(workerSource.includes("status:'WEB_ACTION_EVIDENCE_OBSERVED'"));
+assert.ok(!webCapabilityContract.tools.some(tool=>internalProtocolRoutes.has(tool.route)));
 assert.ok(workerSource.includes("app.post('/worker-drain-status'"));
 assert.ok(workerSource.includes("['/worker-drain', 'drain']"));
 assert.ok(workerSource.includes("['/worker-resume', 'resume']"));
@@ -83,7 +90,7 @@ assert.throws(
 );
 
 for (const route of workerRoutes) {
-  assert.ok(contractRoutes.has(route) || allowedLegacyRoutes.has(route) || adminRoutes.has(route), `worker POST route is undocumented by the capability contract: ${route}`);
+  assert.ok(contractRoutes.has(route) || allowedLegacyRoutes.has(route) || adminRoutes.has(route) || internalProtocolRoutes.has(route), `worker POST route is undocumented by the capability contract: ${route}`);
 }
 
 for (const [toolName, behavior] of [
